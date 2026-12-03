@@ -315,29 +315,91 @@ def test_burst_stands_down_after_nd_dmessages() -> None:
     assert owner.estate.tec == 0 and not atk.bus_off
 
 
-def test_chester_sends_admessages_after_counterattack() -> None:
-    """Chester sends 15 ADmessages (ID 0x022, DLC 7, data 0x00) once it has
-    seen error-aborted frames on a protected ID followed by a Dmessage, and
-    stays silent on ordinary traffic."""
-    from parrot_sim.simulator import Attacker, Bus, Chester, EcuNode
+def test_chester_frame_and_activation() -> None:
+    """Chester's ADmessage is ID 0x022, DLC 7, data 0x00; ordinary traffic on
+    the protected ID never activates it, a Dmessage on it does."""
+    from parrot_sim.simulator import Bus, Chester, EcuNode
 
-    ch = Chester(protected_ids=(0x120,))
+    ch = Chester(protected_ids=(0x00F,))
     ad = ch.admessage()
     assert (ad.arb_id, ad.dlc, ad.data) == (0x022, 7, b"\x00" * 7)
 
-    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
-    quiet = Chester(protected_ids=(0x120,))
-    Bus([owner, quiet]).run(duration_bits=50_000)
+    owner = EcuNode("OWNER", 0x00F, payload=b"\x11" * 7, period_bits=10_000, parrot=True)
+    quiet = Chester.at_frequency(8000, 1_000_000, protected_ids=(0x00F,))
+    Bus([owner, quiet], bitrate=1_000_000).run(duration_bits=100_000)
     assert quiet.activations == 0 and quiet.admessages_sent == 0
 
-    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
-    atk = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500)
-    bus = Bus([owner, atk, ch])
-    log = bus.run(duration_bits=20_000)
-    assert ch.activations == 1
-    assert ch.admessages_sent == 15
-    assert sum(1 for s in log if s.winner == "CHESTER") == 15
+    # A fast owner's back-to-back Dmessages (0x00F) win every arbitration
+    # against 0x022: Chester activates but only fills idle time, so it gets
+    # on the bus only when the owner is slow (SJA1000-like turnaround).
+    for turnaround_us, expect_frames in ((0.0, False), (31.0, True)):
+        owner = EcuNode("OWNER", 0x00F, payload=b"\x11" * 7, period_bits=10_000,
+                        parrot=True, min_tx_gap_us=turnaround_us)
+        owner.mode = EcuNode.BURST        # defending: sends Dmessages
+        helper = Chester.at_frequency(8000, 1_000_000, protected_ids=(0x00F,))
+        Bus([owner, helper], bitrate=1_000_000).run(duration_bits=5_000)
+        assert helper.activations == 1
+        assert (helper.admessages_sent > 0) is expect_frames
+
+
+def _paper_setup(turnaround_us, chester_hz=None, seed=0):
+    """1 Mbit/s, ID 0x00F, DLC 7, 200 Hz attacker with 10 % jitter."""
+    import random
+    from parrot_sim.simulator import Attacker, Bus, Chester, EcuNode
+
+    rng = random.Random(seed)
+    owner = EcuNode("OWNER", 0x00F, payload=b"\x11" * 7, period_bits=10_000,
+                    phase=rng.randrange(10_000), parrot=True,
+                    min_tx_gap_us=turnaround_us)
+    atk = Attacker("ATTACKER", 0x00F, spoof_payload=b"\xDE" * 7,
+                   inject_period_bits=5_000, phase=rng.randrange(5_000),
+                   jitter=0.1, seed=seed + 1000)
+    nodes = [owner, atk]
+    ch = None
+    if chester_hz:
+        ch = Chester.at_frequency(chester_hz, 1_000_000, protected_ids=(0x00F,))
+        nodes.append(ch)
+    return Bus(nodes, bitrate=1_000_000), owner, atk, ch
+
+
+def test_controller_speed_and_chester_rescue() -> None:
+    """Paper experiments in miniature: an FPGA-speed defender ejects the
+    attacker; an SJA1000-speed defender cannot (the attacker's queued spoof
+    always starts during its 31 us turnaround); Chester at 8 kHz rescues it
+    and stands down once the defense is over."""
+    bus, owner, atk, _ = _paper_setup(3.0)
+    bus.run(1_000_000, stop_when=lambda: atk.bus_off)
+    assert atk.bus_off and bus.spoof_success == 1 and not owner.bus_off
+
+    bus, owner, atk, _ = _paper_setup(31.0)
+    bus.run(300_000)
+    assert not atk.bus_off and bus.spoof_success > 50
+
+    bus, owner, atk, ch = _paper_setup(31.0, chester_hz=8000)
+    log = bus.run(1_000_000)
     assert atk.bus_off and not owner.bus_off and not ch.bus_off
+    t_busoff = next(s.t_bits for s in log if s.counters["ATTACKER"][2] == "bus_off")
+    last_chester = max(s.t_bits for s in log if s.winner == "CHESTER")
+    assert last_chester <= t_busoff + 2 * ch.active_window_bits
+
+
+def test_attacker_jitter_and_latency_telemetry() -> None:
+    """Attacker jitter stays within +/- jitter * period, and EcuNode records
+    the queuing delay of its normal frames."""
+    from parrot_sim.simulator import Attacker, Bus, EcuNode
+
+    atk = Attacker("A", 0x100, inject_period_bits=1_000, phase=0, jitter=0.1, seed=3)
+    bus = Bus([atk], bitrate=1_000_000)
+    log = bus.run(200_000)
+    starts = [s.t_bits for s in log if s.winner == "A"]
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert gaps and all(900 <= g <= 1_100 for g in gaps) and len(set(gaps)) > 1
+
+    hi = EcuNode("HI", 0x010, payload=b"\x00" * 8, period_bits=1_000, phase=0)
+    lo = EcuNode("LO", 0x200, payload=b"\x00" * 8, period_bits=1_000, phase=0)
+    Bus([hi, lo], bitrate=1_000_000).run(10_000)
+    assert all(d == 0 for _, d in hi.latencies)
+    assert lo.latencies and all(d > 0 for _, d in lo.latencies)   # waits for HI
 
 
 def run_all() -> None:
@@ -354,7 +416,9 @@ def run_all() -> None:
         test_parrot_detection_requires_foreign_frame_with_own_id,
         test_second_strike_burst_then_fifteen_final_dmessages,
         test_burst_stands_down_after_nd_dmessages,
-        test_chester_sends_admessages_after_counterattack,
+        test_chester_frame_and_activation,
+        test_controller_speed_and_chester_rescue,
+        test_attacker_jitter_and_latency_telemetry,
     ]
     for fn in tests:
         fn()

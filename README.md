@@ -8,42 +8,39 @@ Repo: <https://github.com/sournachos/parrot>
 ## What this is
 
 A **bit-level, data-link-layer CAN simulator** written from scratch in Python,
-used to implement and evaluate the Parrot defense. It reproduces the part of CAN
-that the defense actually depends on and that the ICSim lab's `vcan0` does **not**
-model: bit-wise arbitration, bit monitoring, bit stuffing, active/passive error
-flags, automatic retransmission, the Transmit/Receive Error Counters (TEC/REC)
-and the `error-active → error-passive → bus-off` state machine.
+used to implement Parrot and replicate the paper's experiments. It reproduces
+the part of CAN the defense depends on and that the ICSim lab's `vcan0` does
+**not** model: bit-wise arbitration, bit monitoring, bit stuffing,
+active/passive error flags, automatic retransmission, interframe and
+suspend-transmission timing, the TEC/REC counters and the
+`error-active → error-passive → bus-off` state machine.
 
 > Why not `vcan0`? SocketCAN's virtual bus only forwards frames. It has no
 > arbitration, no error counters and no bus-off, so Parrot's mechanism is
-> literally invisible on it. Demonstrating Parrot requires simulating the
-> data-link layer — which is what this project does.
+> literally invisible on it.
 
 ## The mechanism: Algorithm 1 (Second-Strike) + Chester
 
-CAN has no authentication: any node can inject a frame with another ECU's ID
-(spoofing). Parrot runs on the legitimate owner of an ID and uses only what a
-real controller can observe — completed frames on the bus and its own error
+Parrot runs on the legitimate owner of an ID and uses only what a real
+controller can observe — completed frames on the bus and its own error
 counters.
 
 1. **Detect (`suspectFound`).** A completed frame carrying the owner's ID that
-   the owner did not send. Parrot cannot stop this first spoof; it strikes on
-   the *second* one.
-2. **Burst.** The owner sends up to **ND** back-to-back *Dmessages* (its own
-   ID, all-`0x00` payload) so the attacker's next spoof starts in the same bit
-   slot and collides with one. Both are error-active, so the attacker's Active
-   Error Flag aborts the frame and **both** take `TEC += 8`; both retransmit
-   automatically and collide again. After 16 collisions both are at TEC 128.
-3. **Second strike.** The owner sees its *own* TEC go error-passive, which
-   tells it the attacker is there too. On the 17th collision the attacker's
-   flag is recessive, the all-dominant Dmessage completes (owner 127, back to
-   error-active; attacker 136), and the owner sends **15 final Dmessages**.
-   Each one starts before the attacker's 14-bit Passive Error Flag can finish
-   → form error → `136 + 15 × 8 = 256` → **bus-off**.
-4. **Chester** (optional assisting neighbour). After seeing error-aborted
-   frames on a protected ID followed by a completed Dmessage, it sends 15
-   *ADmessages* (ID `0x022`, DLC 7, data `0x00`) back-to-back to keep the bus
-   busy during the final strike.
+   the owner did not send. The first spoof always lands.
+2. **Burst.** Up to **ND** back-to-back *Dmessages* (own ID, all-`0x00`
+   payload), so the attacker's next spoof starts in the same bit slot and
+   collides. Both are error-active: the attacker's Active Error Flag aborts
+   the frame, **both** take `TEC += 8`, both retransmit and collide again.
+   After 16 collisions both are at TEC 128.
+3. **Second strike.** The owner sees its own TEC go error-passive, so the
+   attacker is too. It wins the 17th collision (owner 127, attacker 136) and
+   sends **15 final Dmessages** that cut the attacker's 14-bit Passive Error
+   Flags short → `136 + 15 × 8 = 256` → **bus-off**.
+4. **Chester** (fast neighbour). Seeing a Dmessage or an error-aborted frame
+   on the protected ID, it sends *ADmessages* (ID `0x022`, DLC 7, data
+   `0x00`) at a set frequency. `0x022` loses arbitration to `0x00F`, so
+   ADmessages only fill idle time — giving a slow defender and the attacker
+   common start instants, and starving the attacker's passive flags.
 
 ## Files
 
@@ -53,56 +50,45 @@ parrot_sim/
                   TEC/REC state machine, active/passive error flags
   simulator.py    EcuNode (Parrot Algorithm 1), Chester, Attacker,
                   bus scheduler with retransmission and IFS timing
-selftest.py       13 tests of the CAN layer and of Algorithm 1 / Chester
-experiments.py    runs all scenarios, writes out/*.csv and out/summary.json
-make_plots.py     renders out/*.png from the CSVs
+selftest.py       15 tests of the CAN layer, Algorithm 1 and Chester
+experiments.py    paper experiments + custom latency experiment -> out/
+make_plots.py     renders out/fig1..5.png
 build_report.js   builds Parrot_Report.docx (npm install; npm run build-report)
-out/              generated results (CSV, JSON, PNG)
+REPORT_DRAFT.md   report text mapped to the course template
 ```
 
 ## Run it
 
 ```bash
-python3 selftest.py       # all 13 must PASS before trusting any result
-python3 experiments.py    # writes out/summary.json + out/*.csv
+python3 selftest.py       # all 15 must PASS before trusting any result
+python3 experiments.py    # ~3 min; PARROT_TRIALS=5 for a quick run
 python3 make_plots.py     # writes out/fig1..5.png
 ```
 No third-party dependencies except `matplotlib` (plots only). Python 3.10+.
 
-## Results (500 kbit/s, standard 11-bit frames)
+## Results (1 Mbit/s, ID 0x00F, DLC 7, 200 Hz attacker ±10 % jitter, 20 × 1 s trials)
 
-| Scenario | Defense | Spoofs that reached the bus | Attacker | Defender |
-|---|---|---|---|---|
-| E1 baseline | none | **121** land | bus-off only after ~364 ms (chance collisions with the owner's own frames) | reaches TEC 128 too |
-| E2 Parrot | Algorithm 1 | **1** lands (the one that triggers detection) | **bus-off @ 6.4 ms** | burst at 1.0 ms → final at 4.7 ms → monitor at 7.3 ms; 33 Dmessages |
-| E3 defender cost | Parrot (E2 run) | — | — | **TEC 128 at 4.6 ms (briefly error-passive), recovers to 14** |
-| E4 rate sweep | Parrot | 1 per run | bus-off in 3.6 ms (1250 Hz) … 14.9 ms (83 Hz) | — |
-| E5 false-positive | Parrot, no attacker | — | — | 0 detections, no bus-off, max TEC 0 |
-| E6 Chester | Parrot ± Chester | 1 in both | bus-off @ 6.4 ms without, 8.1 ms with | Chester sends 15 ADmessages, TEC 0 |
-| E7 burst length | ND = 16 … 128 | 1 if ND covers the attack period, every spoof otherwise | see fig5 | — |
+| Experiment | Configuration | Attacker bus-off | Notes |
+|---|---|---|---|
+| X1 (paper exp. 1) | Parrot on SJA1000 (31 µs turnaround) | **0 %** | every spoof lands; 4 µs already fails |
+| X2 (paper exp. 2) | Parrot on FPGA (3 µs) | **100 %**, median 9.4 ms | exactly 1 spoof lands; owner peaks at TEC 128 |
+| X3 (paper exp. 3) | SJA1000 + Chester ≤ 3.75 kHz / ≥ 3.9 kHz | **0 % / 100 %** | threshold ≈ one ADmessage per Dmessage cycle (≈ 3 846 Hz); 266–620 ms |
+| X4 (ours) | worst-case delay of lower-priority ECUs | — | 0.09 ms → 5–8 ms with Parrot (FPGA), 46–69 ms with Chester 8 kHz |
+| Sanity | no defense / no attacker | — | 200/200 spoofs land / 0 detections |
 
-- **fig1** attacker TEC vs time — Parrot vs no defense
-- **fig2** defender TEC vs time under Parrot — the cost of active error flags
-- **fig3** time-to-bus-off vs injection rate
-- **fig4** spoofed frames delivered: 121 → 1
-- **fig5** burst length ND × attack period: ejected or never
+- **fig1** bus-off % and attacker TEC: SJA1000 vs FPGA defender
+- **fig2** cost to the defender: owner TEC reaches 128, recovers slowly
+- **fig3** Chester frequency sweep with the predicted threshold
+- **fig4** worst-case queuing delay of lower-priority traffic
+- **fig5** burst length ND vs attack period
 
-## Honest limitations (discuss in the report)
+## Limitations (see REPORT_DRAFT.md for the full critical evaluation)
 
-1. **The first spoof always lands.** Detection needs a completed foreign frame
-   on the owner's ID, so Parrot is a *second*-strike defense by design.
-2. **ND must outlast the attacker's inter-arrival time** (E7, fig5). A burst
-   of ND Dmessages covers ~ND × 87 bit-times; a slower attacker is never
-   collided with and every spoof lands. The default `ND = 100` covers attackers
-   down to ~57 Hz at 500 kbit/s.
-3. **The defender must transmit back-to-back.** A queued spoof starts as soon
-   as the bus is idle, so a defender whose controller needs even a few extra
-   bit-times between its own frames (`min_tx_gap_us`) never collides with it.
-4. **Chester is redundant in this model** (E6). Whenever the defender wins the
-   burst race, its own 15 Dmessages and the attacker's retransmissions already
-   deliver the remaining errors; Chester's higher-priority, longer ADmessages
-   only delay bus-off by ~1.7 ms.
-5. Error frames are modelled by their counter effect and duration, not emitted
-   bit-for-bit; timing is event-level, not analog CAN-H/CAN-L waveforms.
-
-See `REPORT_DRAFT.md` for text mapped to the course report template.
+- **Simulator:** one constant turnaround per controller; error frames modelled
+  by effect and duration; no physical layer or noise; bus-off is permanent
+  (no auto-recovery); fixed-rate, non-adaptive attacker; deterministic apart
+  from phase and jitter, so outcomes are 0 % or 100 %.
+- **Parrot:** at least one spoof always lands; needs a controller within one
+  bit-time of back-to-back transmission, or Chester; Dmessages deliver
+  zero-payload frames on the protected ID; bursts and ADmessages delay all
+  lower-priority traffic; the owner reaches TEC 128 and recovers slowly.

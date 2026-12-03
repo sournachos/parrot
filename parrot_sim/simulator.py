@@ -18,14 +18,20 @@ Parrot (Dagan & Wool) is implemented inside the nodes, not the bus:
     its own TEC, wins the 17th collision, then sends 15 final Dmessages
     whose back-to-back SOFs cut the attacker's Passive Error Flag short
     (136 + 15 * 8 = 256 -> bus-off).
-  * Chester is a cooperating neighbour. When it observes error-aborted
-    frames on a protected ID followed by a completed Dmessage, it sends 15
-    ADmessages (ID 0x022, DLC 7, data 0x00) back-to-back, keeping the bus
-    busy even when the defender's own controller is too slow to do so.
+  * Chester is a cooperating neighbour with a fast controller. When it sees
+    a Dmessage (or an error-aborted frame) on a protected ID it sends
+    ADmessages (ID 0x022, DLC 7, data 0x00) at a configurable frequency for
+    as long as the defense stays visible on the bus. Because 0x022 loses
+    arbitration to the protected ID, ADmessages only fill idle time: they
+    create common start-of-frame instants at which a slow defender and the
+    attacker's queued spoof collide, and they cut the attacker's Passive
+    Error Flags short once it is error-passive.
 """
 
 from __future__ import annotations
+import random
 from dataclasses import dataclass
+from typing import Callable
 
 from .can_core import (
     Frame,
@@ -40,6 +46,7 @@ IFS_BITS = 3                   # Intermission (3 recessive bits)
 SUSPEND_TX_BITS = 8            # Extra recessive bits for Error-Passive transmitters
 FRAME_TAIL_RECESSIVE_BITS = 8  # ACK delimiter (1) + EOF (7)
 ACTIVE_ERROR_OVERHEAD_BITS = 14  # 6 dominant Active Error Flag + 8 Error Delimiter
+INF = float("inf")
 
 # Parrot Algorithm 1 (Second-Strike) parameters
 PARROT_BURST_ND = 100          # ND: max Dmessages in the burst before giving up;
@@ -50,7 +57,8 @@ PARROT_FINAL_DMESSAGES = 15    # final Dmessages after reaching ERROR_PASSIVE
 # Chester (assisting node) parameters
 CHESTER_ID = 0x022
 CHESTER_DLC = 7
-CHESTER_ADMESSAGES = 15
+CHESTER_ACTIVE_WINDOW_BITS = 20_000   # stay active this long after the last
+                                      # Dmessage / abort seen on a protected ID
 
 
 @dataclass
@@ -96,6 +104,11 @@ class Node:
     def observe(self, ev: BusEvent) -> None:
         """Called after every bus slot. Default: nothing to react to."""
 
+    def next_wake(self, t: int) -> float:
+        """Earliest time after t at which ready() can become True if nothing
+        happens on the bus meanwhile (lets the bus skip idle bits)."""
+        return t + 1
+
 
 class EcuNode(Node):
     """Legitimate ECU that owns `owned_id`. With parrot=True it runs Parrot
@@ -134,6 +147,10 @@ class EcuNode(Node):
         self.detections = 0
         self.dmessages_sent = 0
         self.defense_log: list[tuple[int, str]] = []
+        # Normal-traffic queuing delay: (release_t, start_t - release_t) bits,
+        # and periods skipped because the previous instance was still queued.
+        self.latencies: list[tuple[int, int]] = []
+        self.missed_periods = 0
 
     # -- scheduling ---------------------------------------------------------
     @property
@@ -146,6 +163,13 @@ class EcuNode(Node):
         if self.pending_frame is not None or self.defending:
             return True        # Dmessages go out back-to-back
         return t >= self.next_tx
+
+    def next_wake(self, t: int) -> float:
+        if self.bus_off:
+            return INF
+        if self.pending_frame is not None or self.defending:
+            return max(self.earliest_tx_t, t + 1)
+        return max(self.earliest_tx_t, self.next_tx, t + 1)
 
     def dmessage(self) -> Frame:
         """Dmessage: own ID, same DLC as normal traffic, all-dominant data."""
@@ -161,9 +185,18 @@ class EcuNode(Node):
     def scheduled_sent(self, t: int) -> None:
         sent = self.frame()
         self.pending_frame = None
+        # A Dmessage is only one if we are defending: a normal frame may also
+        # carry an all-zero payload.
+        dmsg = self.defending and sent.arb_id == self.owned_id and is_dmessage(sent)
+        if not dmsg and self.next_tx <= t:
+            self.latencies.append((self.next_tx, t - self.next_tx))
+        periods = 0
         while self.next_tx <= t:
             self.next_tx += self.period_bits
-        if self.defending and sent.arb_id == self.owned_id and is_dmessage(sent):
+            periods += 1
+        if not dmsg and periods > 1:
+            self.missed_periods += periods - 1
+        if dmsg:
             self._dmessage_completed(t)
 
     # -- Algorithm 1 (Second-Strike) ----------------------------------------
@@ -214,10 +247,10 @@ class EcuNode(Node):
 
 
 class Chester(Node):
-    """Assisting neighbour node. After observing a Parrot counterattack on a
-    protected ID (error-aborted frames on that ID, then a completed
-    Dmessage), it sends ADmessages back-to-back so the attacker's Passive
-    Error Flag never gets the 14 recessive bits it needs."""
+    """Assisting neighbour node (fast controller). Seeing a Dmessage or an
+    error-aborted frame on a protected ID activates it; while active it
+    sends an ADmessage every `period_bits` (None = back-to-back). It stands
+    down `active_window_bits` after the last such sign of the defense."""
 
     def __init__(
         self,
@@ -225,26 +258,45 @@ class Chester(Node):
         protected_ids: tuple[int, ...] = (),
         assist_id: int = CHESTER_ID,
         dlc: int = CHESTER_DLC,
-        admessages: int = CHESTER_ADMESSAGES,
+        period_bits: int | None = None,
+        active_window_bits: int = CHESTER_ACTIVE_WINDOW_BITS,
         min_tx_gap_us: float = 0.0,
     ):
         super().__init__(name, min_tx_gap_us=min_tx_gap_us)
         self.protected_ids = set(protected_ids)
         self.assist_id = assist_id
         self.dlc = dlc
-        self.admessages = admessages
-        self.remaining = 0
-        self.aborts_seen: dict[int, int] = {}
+        self.period_bits = period_bits
+        self.active_window_bits = active_window_bits
+        self.active_until = -1
+        self.next_tx = 0
         self.activations = 0
         self.admessages_sent = 0
+
+    @classmethod
+    def at_frequency(cls, hz: float, bitrate: int, **kw) -> "Chester":
+        return cls(period_bits=max(1, int(round(bitrate / hz))), **kw)
 
     def admessage(self) -> Frame:
         return Frame(self.assist_id, b"\x00" * self.dlc)
 
+    def active(self, t: int) -> bool:
+        return t <= self.active_until
+
     def ready(self, t: int) -> bool:
         if self.bus_off or t < self.earliest_tx_t:
             return False
-        return self.pending_frame is not None or self.remaining > 0
+        if self.pending_frame is not None:
+            return True
+        return self.active(t) and t >= self.next_tx
+
+    def next_wake(self, t: int) -> float:
+        if self.bus_off:
+            return INF
+        if self.pending_frame is not None:
+            return max(self.earliest_tx_t, t + 1)
+        wake = max(self.earliest_tx_t, self.next_tx, t + 1)
+        return wake if wake <= self.active_until else INF
 
     def frame(self) -> Frame:
         return self.pending_frame or self.admessage()
@@ -252,19 +304,16 @@ class Chester(Node):
     def scheduled_sent(self, t: int) -> None:
         self.pending_frame = None
         self.admessages_sent += 1
-        self.remaining = max(0, self.remaining - 1)
+        self.next_tx = t + (self.period_bits or 0)
 
     def observe(self, ev: BusEvent) -> None:
         if self.bus_off or ev.arb_id not in self.protected_ids:
             return
-        if ev.kind == "abort":
-            self.aborts_seen[ev.arb_id] = self.aborts_seen.get(ev.arb_id, 0) + 1
-            return
-        if is_dmessage(ev.frame) and self.aborts_seen.get(ev.arb_id, 0) > 0:
-            # Defender broke the symmetry: join the final strike.
-            self.remaining = self.admessages
-            self.activations += 1
-        self.aborts_seen[ev.arb_id] = 0
+        if ev.kind == "abort" or (ev.frame is not None and is_dmessage(ev.frame)):
+            if not self.active(ev.t_bits):
+                self.activations += 1
+                self.next_tx = ev.t_bits
+            self.active_until = ev.t_bits + self.active_window_bits
 
 
 class Attacker(Node):
@@ -277,8 +326,12 @@ class Attacker(Node):
         phase: int = 500,
         max_injections: int | None = None,
         min_tx_gap_us: float = 0.0,
+        jitter: float = 0.0,
+        seed: int = 0,
     ):
         super().__init__(name, min_tx_gap_us=min_tx_gap_us)
+        self.jitter_bits = int(inject_period_bits * jitter)
+        self.rng = random.Random(seed)
         self.target_id = target_id
         self.spoof_payload = spoof_payload
         self.inject_period_bits = inject_period_bits
@@ -297,6 +350,15 @@ class Attacker(Node):
             return False
         return True
 
+    def next_wake(self, t: int) -> float:
+        if self.bus_off:
+            return INF
+        if self.pending_frame is not None:
+            return max(self.earliest_tx_t, t + 1)
+        if self.max_injections is not None and self.injections >= self.max_injections:
+            return INF
+        return max(self.earliest_tx_t, self.next_tx, t + 1)
+
     def frame(self) -> Frame:
         if self.pending_frame is not None:
             return self.pending_frame
@@ -305,7 +367,8 @@ class Attacker(Node):
     def scheduled_sent(self, t: int) -> None:
         self.pending_frame = None
         while self.next_tx <= t:
-            self.next_tx += self.inject_period_bits
+            jit = self.rng.randint(-self.jitter_bits, self.jitter_bits) if self.jitter_bits else 0
+            self.next_tx += self.inject_period_bits + jit
 
 
 # ---------------------------------------------------------------------------
@@ -359,14 +422,24 @@ class Bus:
             if n.estate.pending_passive_flag and not n.bus_off:
                 n.estate.consume_interframe_recessive_bits(available_recessive_bits)
 
-    def run(self, duration_bits: int = 400_000) -> list[Snapshot]:
+    def run(
+        self,
+        duration_bits: int = 400_000,
+        stop_when: Callable[[], bool] | None = None,
+    ) -> list[Snapshot]:
+        """Simulate up to duration_bits; stop early once stop_when() holds
+        (checked after every bus event)."""
         t = 0
         last_frame_end_t: int | None = None
 
         while t < duration_bits:
             ready = [n for n in self.nodes if hasattr(n, "ready") and n.ready(t)]
             if not ready:
-                t += 1
+                # Jump over idle bits to the next instant any node can start.
+                wake = min((n.next_wake(t) for n in self.nodes), default=INF)
+                if wake == INF:
+                    break
+                t = int(wake)
                 continue
 
             # Evaluate recessive gap since the previous frame ended
@@ -422,6 +495,8 @@ class Bus:
                     None, None, [n for n, _ in contenders]))
                 last_frame_end_t = frame_end_t
                 t = frame_end_t + IFS_BITS
+                if stop_when is not None and stop_when():
+                    break
                 continue
 
             # --- Case 2: A winning frame completed -------------------------
@@ -462,5 +537,7 @@ class Bus:
                 [n for n, _ in contenders]))
             last_frame_end_t = frame_end_t
             t = frame_end_t + IFS_BITS
+            if stop_when is not None and stop_when():
+                break
 
         return self.log

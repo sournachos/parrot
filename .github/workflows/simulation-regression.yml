@@ -40,72 +40,53 @@ jobs:
 
           summary = json.loads(Path("out/summary.json").read_text())
 
-          required = {
-              "E1_baseline",
-              "E2_parrot",
-              "E3_defender_cost",
-              "E4_sweep",
-              "E5_false_positive",
-              "E6_chester",
-              "E7_burst_nd",
-          }
+          required = {"setup", "S0_sanity", "X1_sja1000", "X2_fpga",
+                      "X3_chester_sweep", "X4_latency", "S1_burst_nd"}
           assert required <= summary.keys(), (
               f"Missing experiments: {sorted(required - summary.keys())}"
           )
+          setup = summary["setup"]
+          assert setup["bitrate_bps"] == 1_000_000
+          assert setup["defended_id"] == "0xf" and setup["dlc"] == 7
 
-          baseline = summary["E1_baseline"]
-          assert baseline["spoofs_landed"] > 0
-          assert baseline["attacker_busoff"]
+          # Sanity: the attack works without a defense, and Parrot never
+          # fires on legitimate-only traffic.
+          sanity = summary["S0_sanity"]
+          assert sanity["no_defense"]["spoofs_landed"] > 100, sanity
+          assert sanity["no_attacker"]["detections"] == 0, sanity
+          assert not sanity["no_attacker"]["any_busoff"], sanity
 
-          # Parrot Algorithm 1 (Second-Strike): the first spoof is what the
-          # owner detects, so exactly one lands before the counterattack.
-          parrot = summary["E2_parrot"]
-          assert parrot["spoofs_landed"] == 1, parrot
-          assert parrot["detections"] == 1, parrot
-          assert [p["mode"] for p in parrot["defense_phases"]] == [
-              "burst", "final", "monitor"], parrot
-          assert parrot["attacker_busoff"]
-          assert not parrot["owner_busoff"]
+          # Paper experiments 1 and 2: a slow SJA1000 defender never ejects
+          # the attacker, a fast FPGA defender always does, after exactly one
+          # landed spoof (Second-Strike) and without losing the owner.
+          slow, fast = summary["X1_sja1000"], summary["X2_fpga"]
+          assert slow["busoff_pct"] == 0.0, slow
+          assert fast["busoff_pct"] == 100.0, fast
+          assert fast["spoofs_landed_median"] == 1, fast
+          assert fast["owner_busoff_trials"] == 0, fast
+          assert fast["owner_peak_tec_max"] <= 128, fast
 
-          # ISO 11898-1: under automatic retransmission, 16 active collisions
-          # charge both contenders to TEC=128 (ERROR_PASSIVE); on the 17th
-          # collision the dominant owner completes (TEC=127, ERROR_ACTIVE)
-          # and recovers while the attacker is driven to BUS_OFF.
-          cost = summary["E3_defender_cost"]
-          assert 0 < cost["owner_peak_tec"] <= 128, cost
-          assert cost["owner_final_state"] == "error_active", cost
-          assert not cost["owner_busoff"], cost
-          assert cost["owner_final_tec"] < cost["owner_peak_tec"], cost
+          # Paper experiment 3: Chester rescues the slow defender once it can
+          # fit one ADmessage per Dmessage cycle (~3.85 kHz) and not below.
+          sweep = {r["chester_hz"]: r for r in summary["X3_chester_sweep"]}
+          assert all(sweep[f]["busoff_pct"] == 0.0 for f in (500, 1000, 2000, 3000))
+          assert all(sweep[f]["busoff_pct"] == 100.0 for f in (4000, 5000, 6000, 8000))
+          assert all(r["owner_busoff_trials"] == 0 for r in sweep.values())
+          assert sweep[8000]["time_to_busoff_ms_median"] < sweep[4000]["time_to_busoff_ms_median"]
 
-          sweep = summary["E4_sweep"]
-          assert len(sweep) == 7
-          assert all(row["time_to_busoff_ms"] > 0 for row in sweep)
+          # Custom experiment: Parrot's bursts delay lower-priority traffic
+          # far beyond the no-attack baseline.
+          lat = summary["X4_latency"]
+          for ecu in ("ECU_0x100", "ECU_0x200", "ECU_0x300"):
+              assert lat["parrot_fpga"][ecu]["max_us"] > 10 * max(
+                  lat["no_attack"][ecu]["max_us"], 100), (ecu, lat)
+          assert lat["no_attack"]["ECU_0x100"]["missed_periods"] == 0
 
-          false_positive = summary["E5_false_positive"]
-          assert not false_positive["any_busoff"]
-          assert false_positive["max_tec"] == 0
-          assert false_positive["spoofs_detected"] == 0
-          assert false_positive["parrot_detections"] == 0
-
-          # Chester joins the final strike with 15 ADmessages; the outcome
-          # (one spoof, attacker bus-off, owner healthy) must hold either way.
-          for label, run in summary["E6_chester"].items():
-              assert run["spoofs_landed"] == 1, (label, run)
-              assert run["attacker_busoff"], (label, run)
-              assert not run["owner_busoff"], (label, run)
-          chester = summary["E6_chester"]["with_chester"]
-          assert chester["chester_activations"] == 1, chester
-          assert chester["chester_admessages_sent"] == 15, chester
-
-          # The burst must outlast the attacker's inter-arrival time: the
-          # default ND (100) covers the whole E4 sweep, ND=16 cannot stop a
-          # 1500-bit attacker, and every bus-off costs exactly one spoof.
-          nd = {(r["burst_nd"], r["inject_period_bits"]): r
-                for r in summary["E7_burst_nd"]}
-          assert all(nd[(100, p)]["attacker_busoff"] for p in (400, 1500, 4000, 6000))
-          assert not nd[(16, 1500)]["attacker_busoff"]
-          assert all(r["spoofs_landed"] == 1
-                     for r in summary["E7_burst_nd"] if r["attacker_busoff"])
+          # Supplementary: the burst must outlast the attack period.
+          nd = {(r["burst_nd"], r["attack_period_ms"]): r for r in summary["S1_burst_nd"]}
+          assert nd[(256, 25)]["attacker_busoff"]
+          assert not nd[(16, 5)]["attacker_busoff"]
+          assert all(r["spoofs_landed"] == 1 for r in nd.values() if r["attacker_busoff"])
 
           print("All experiment outcome contracts passed.")
           PY

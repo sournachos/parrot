@@ -1,296 +1,471 @@
 {
-  "bitrate_bps": 500000,
-  "E1_baseline": {
-    "defense": "none",
-    "spoofs_landed": 121,
-    "spoofs_suppressed": 47,
-    "attacker_busoff": true,
-    "attacker_final_tec": 256
+  "setup": {
+    "bitrate_bps": 1000000,
+    "defended_id": "0xf",
+    "dlc": 7,
+    "attack_rate_hz": 200.0,
+    "attack_jitter": 0.1,
+    "trial_ms": 1000.0,
+    "trials": 20,
+    "controller_turnaround_us": {
+      "SJA1000": 31.0,
+      "FPGA": 3.0
+    }
   },
-  "E2_parrot": {
-    "defense": "parrot",
-    "spoofs_landed": 1,
-    "spoofs_suppressed": 22,
-    "attacker_busoff": true,
-    "owner_busoff": false,
-    "time_to_attacker_busoff_ms": 6.424,
-    "injections_until_busoff": 1,
-    "detections": 1,
-    "dmessages_sent": 33,
-    "defense_phases": [
-      {
-        "t_ms": 1.0,
-        "mode": "burst"
-      },
-      {
-        "t_ms": 4.684,
-        "mode": "final"
-      },
-      {
-        "t_ms": 7.294,
-        "mode": "monitor"
-      }
-    ]
+  "S0_sanity": {
+    "no_defense": {
+      "spoofs_landed": 200,
+      "attacker_busoff": false,
+      "attacker_busoff_ms": -1
+    },
+    "no_attacker": {
+      "detections": 0,
+      "any_busoff": false,
+      "max_tec": 0
+    }
   },
-  "E3_defender_cost": {
-    "defense": "parrot",
-    "owner_peak_tec": 128,
-    "owner_peak_t_ms": 4.634,
-    "owner_final_tec": 14,
-    "owner_final_state": "error_active",
-    "owner_ever_error_passive": true,
-    "owner_busoff": false,
-    "note": "while the attacker is error-active, Active Error Flags abort every collision and charge the owner too; both reach TEC=128 after 16 collisions, the owner wins the 17th (TEC=127, back to error-active) and recovers while the attacker is driven to bus-off"
+  "X1_sja1000": {
+    "controller": "SJA1000",
+    "turnaround_us": 31.0,
+    "trials": 20,
+    "busoff_pct": 0.0,
+    "time_to_busoff_ms": {
+      "min": null,
+      "median": null,
+      "max": null
+    },
+    "spoofs_landed_median": 200.0,
+    "detections_median": 63.0,
+    "owner_peak_tec_max": 8,
+    "owner_busoff_trials": 0,
+    "chester_admessages_median": 0.0
   },
-  "E4_sweep": [
+  "X2_fpga": {
+    "controller": "FPGA",
+    "turnaround_us": 3.0,
+    "trials": 20,
+    "busoff_pct": 100.0,
+    "time_to_busoff_ms": {
+      "min": 6.166,
+      "median": 9.368,
+      "max": 11.429
+    },
+    "spoofs_landed_median": 1.0,
+    "detections_median": 1.0,
+    "owner_peak_tec_max": 128,
+    "owner_busoff_trials": 0,
+    "chester_admessages_median": 0.0
+  },
+  "X3_chester_sweep": [
     {
-      "inject_period_bits": 400,
-      "inject_rate_hz": 1250.0,
-      "time_to_busoff_ms": 3.562,
-      "injections_until_busoff": 1
+      "chester_hz": 500,
+      "chester_period_us": 2000.0,
+      "trials": 20,
+      "busoff_pct": 0.0,
+      "spoofs_landed_median": 200.0,
+      "detections_median": 55.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 481.0,
+      "time_to_busoff_ms_median": null
     },
     {
-      "inject_period_bits": 700,
-      "inject_rate_hz": 714.3,
-      "time_to_busoff_ms": 4.258,
-      "injections_until_busoff": 1
+      "chester_hz": 1000,
+      "chester_period_us": 1000.0,
+      "trials": 20,
+      "busoff_pct": 0.0,
+      "spoofs_landed_median": 200.0,
+      "detections_median": 51.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 928.5,
+      "time_to_busoff_ms_median": null
     },
     {
-      "inject_period_bits": 1000,
-      "inject_rate_hz": 500.0,
-      "time_to_busoff_ms": 4.78,
-      "injections_until_busoff": 1
+      "chester_hz": 2000,
+      "chester_period_us": 500.0,
+      "trials": 20,
+      "busoff_pct": 0.0,
+      "spoofs_landed_median": 200.0,
+      "detections_median": 50.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 1898.0,
+      "time_to_busoff_ms_median": null
     },
     {
-      "inject_period_bits": 1500,
-      "inject_rate_hz": 333.3,
-      "time_to_busoff_ms": 5.824,
-      "injections_until_busoff": 1
+      "chester_hz": 3000,
+      "chester_period_us": 333.3,
+      "trials": 20,
+      "busoff_pct": 0.0,
+      "spoofs_landed_median": 200.0,
+      "detections_median": 50.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 2625.0,
+      "time_to_busoff_ms_median": null
     },
     {
-      "inject_period_bits": 2500,
-      "inject_rate_hz": 200.0,
-      "time_to_busoff_ms": 7.738,
-      "injections_until_busoff": 1
+      "chester_hz": 3500,
+      "chester_period_us": 285.7,
+      "trials": 20,
+      "busoff_pct": 0.0,
+      "spoofs_landed_median": 200.0,
+      "detections_median": 50.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 2654.0,
+      "time_to_busoff_ms_median": null
     },
     {
-      "inject_period_bits": 4000,
-      "inject_rate_hz": 125.0,
-      "time_to_busoff_ms": 10.87,
-      "injections_until_busoff": 1
+      "chester_hz": 3750,
+      "chester_period_us": 266.7,
+      "trials": 20,
+      "busoff_pct": 0.0,
+      "spoofs_landed_median": 200.0,
+      "detections_median": 50.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 2667.5,
+      "time_to_busoff_ms_median": null
     },
     {
-      "inject_period_bits": 6000,
-      "inject_rate_hz": 83.3,
-      "time_to_busoff_ms": 14.872,
-      "injections_until_busoff": 1
+      "chester_hz": 3900,
+      "chester_period_us": 256.4,
+      "trials": 20,
+      "busoff_pct": 100.0,
+      "spoofs_landed_median": 124.0,
+      "detections_median": 22.0,
+      "owner_peak_tec_max": 14,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 2334.5,
+      "time_to_busoff_ms_median": 620.281
+    },
+    {
+      "chester_hz": 4000,
+      "chester_period_us": 250.0,
+      "trials": 20,
+      "busoff_pct": 100.0,
+      "spoofs_landed_median": 118.5,
+      "detections_median": 22.5,
+      "owner_peak_tec_max": 15,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 2275.0,
+      "time_to_busoff_ms_median": 592.146
+    },
+    {
+      "chester_hz": 5000,
+      "chester_period_us": 200.0,
+      "trials": 20,
+      "busoff_pct": 100.0,
+      "spoofs_landed_median": 54.0,
+      "detections_median": 11.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 1143.0,
+      "time_to_busoff_ms_median": 273.325
+    },
+    {
+      "chester_hz": 6000,
+      "chester_period_us": 166.7,
+      "trials": 20,
+      "busoff_pct": 100.0,
+      "spoofs_landed_median": 53.5,
+      "detections_median": 11.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 1138.5,
+      "time_to_busoff_ms_median": 270.599
+    },
+    {
+      "chester_hz": 8000,
+      "chester_period_us": 125.0,
+      "trials": 20,
+      "busoff_pct": 100.0,
+      "spoofs_landed_median": 52.5,
+      "detections_median": 11.0,
+      "owner_peak_tec_max": 8,
+      "owner_busoff_trials": 0,
+      "chester_admessages_median": 1157.0,
+      "time_to_busoff_ms_median": 266.109
     }
   ],
-  "E5_false_positive": {
-    "scenario": "3 legit ECUs, Parrot ON, no attacker",
-    "any_busoff": false,
-    "max_tec": 0,
-    "spoofs_detected": 0,
-    "parrot_detections": 0
-  },
-  "E6_chester": {
-    "without_chester": {
-      "spoofs_landed": 1,
-      "attacker_busoff": true,
-      "time_to_attacker_busoff_ms": 6.424,
-      "owner_busoff": false,
-      "owner_final_state": "error_active",
-      "owner_dmessages_sent": 33,
-      "chester_activations": 0,
-      "chester_admessages_sent": 0,
-      "chester_final_tec": null
+  "X4_latency": {
+    "no_attack": {
+      "ECU_0x100": {
+        "mean_us": 2.2,
+        "p99_us": 89.0,
+        "max_us": 90.0,
+        "missed_periods": 0
+      },
+      "ECU_0x200": {
+        "mean_us": 1.4,
+        "p99_us": 57.0,
+        "max_us": 57.0,
+        "missed_periods": 0
+      },
+      "ECU_0x300": {
+        "mean_us": 0.0,
+        "p99_us": 0.0,
+        "max_us": 0.0,
+        "missed_periods": 0
+      }
     },
-    "with_chester": {
-      "spoofs_landed": 1,
-      "attacker_busoff": true,
-      "time_to_attacker_busoff_ms": 8.106,
-      "owner_busoff": false,
-      "owner_final_state": "error_active",
-      "owner_dmessages_sent": 33,
-      "chester_activations": 1,
-      "chester_admessages_sent": 15,
-      "chester_final_tec": 0
+    "attack_no_defense": {
+      "ECU_0x100": {
+        "mean_us": 3.5,
+        "p99_us": 101.0,
+        "max_us": 208.0,
+        "missed_periods": 0
+      },
+      "ECU_0x200": {
+        "mean_us": 12.1,
+        "p99_us": 106.0,
+        "max_us": 213.0,
+        "missed_periods": 0
+      },
+      "ECU_0x300": {
+        "mean_us": 3.0,
+        "p99_us": 83.0,
+        "max_us": 204.0,
+        "missed_periods": 0
+      }
+    },
+    "parrot_fpga": {
+      "ECU_0x100": {
+        "mean_us": 13.0,
+        "p99_us": 101.0,
+        "max_us": 5107.0,
+        "missed_periods": 34
+      },
+      "ECU_0x200": {
+        "mean_us": 34.3,
+        "p99_us": 106.0,
+        "max_us": 7410.0,
+        "missed_periods": 9
+      },
+      "ECU_0x300": {
+        "mean_us": 29.2,
+        "p99_us": 15.0,
+        "max_us": 7773.0,
+        "missed_periods": 0
+      }
+    },
+    "parrot_sja1000_chester_4khz": {
+      "ECU_0x100": {
+        "mean_us": 61.0,
+        "p99_us": 491.0,
+        "max_us": 891.0,
+        "missed_periods": 0
+      },
+      "ECU_0x200": {
+        "mean_us": 119.0,
+        "p99_us": 895.0,
+        "max_us": 1144.0,
+        "missed_periods": 0
+      },
+      "ECU_0x300": {
+        "mean_us": 110.5,
+        "p99_us": 1088.0,
+        "max_us": 1547.0,
+        "missed_periods": 0
+      }
+    },
+    "parrot_sja1000_chester_8khz": {
+      "ECU_0x100": {
+        "mean_us": 637.6,
+        "p99_us": 22894.0,
+        "max_us": 47166.0,
+        "missed_periods": 2332
+      },
+      "ECU_0x200": {
+        "mean_us": 1449.2,
+        "p99_us": 23392.0,
+        "max_us": 45877.0,
+        "missed_periods": 819
+      },
+      "ECU_0x300": {
+        "mean_us": 2503.3,
+        "p99_us": 38483.0,
+        "max_us": 69194.0,
+        "missed_periods": 326
+      }
     }
   },
-  "E7_burst_nd": [
+  "S1_burst_nd": [
     {
       "burst_nd": 16,
-      "inject_period_bits": 400,
+      "attack_period_ms": 1,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 3.562,
+      "time_to_busoff_ms": 3.251,
       "spoofs_landed": 1
     },
     {
       "burst_nd": 16,
-      "inject_period_bits": 1500,
+      "attack_period_ms": 5,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
-      "spoofs_landed": 400
+      "spoofs_landed": 200
     },
     {
       "burst_nd": 16,
-      "inject_period_bits": 4000,
-      "attacker_busoff": false,
-      "time_to_busoff_ms": -1,
-      "spoofs_landed": 150
-    },
-    {
-      "burst_nd": 16,
-      "inject_period_bits": 6000,
+      "attack_period_ms": 10,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
       "spoofs_landed": 100
     },
     {
       "burst_nd": 16,
-      "inject_period_bits": 10000,
+      "attack_period_ms": 15,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
-      "spoofs_landed": 60
+      "spoofs_landed": 66
+    },
+    {
+      "burst_nd": 16,
+      "attack_period_ms": 25,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 40
     },
     {
       "burst_nd": 32,
-      "inject_period_bits": 400,
+      "attack_period_ms": 1,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 3.562,
+      "time_to_busoff_ms": 3.251,
       "spoofs_landed": 1
     },
     {
       "burst_nd": 32,
-      "inject_period_bits": 1500,
-      "attacker_busoff": true,
-      "time_to_busoff_ms": 5.824,
-      "spoofs_landed": 1
-    },
-    {
-      "burst_nd": 32,
-      "inject_period_bits": 4000,
+      "attack_period_ms": 5,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
-      "spoofs_landed": 150
+      "spoofs_landed": 200
     },
     {
       "burst_nd": 32,
-      "inject_period_bits": 6000,
+      "attack_period_ms": 10,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
       "spoofs_landed": 100
     },
     {
       "burst_nd": 32,
-      "inject_period_bits": 10000,
+      "attack_period_ms": 15,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
-      "spoofs_landed": 60
+      "spoofs_landed": 66
+    },
+    {
+      "burst_nd": 32,
+      "attack_period_ms": 25,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 40
     },
     {
       "burst_nd": 64,
-      "inject_period_bits": 400,
+      "attack_period_ms": 1,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 3.562,
+      "time_to_busoff_ms": 3.251,
       "spoofs_landed": 1
     },
     {
       "burst_nd": 64,
-      "inject_period_bits": 1500,
+      "attack_period_ms": 5,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 5.824,
+      "time_to_busoff_ms": 9.98,
       "spoofs_landed": 1
     },
     {
       "burst_nd": 64,
-      "inject_period_bits": 4000,
-      "attacker_busoff": true,
-      "time_to_busoff_ms": 10.87,
-      "spoofs_landed": 1
-    },
-    {
-      "burst_nd": 64,
-      "inject_period_bits": 6000,
+      "attack_period_ms": 10,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
       "spoofs_landed": 100
     },
     {
       "burst_nd": 64,
-      "inject_period_bits": 10000,
+      "attack_period_ms": 15,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
-      "spoofs_landed": 60
+      "spoofs_landed": 66
     },
     {
-      "burst_nd": 100,
-      "inject_period_bits": 400,
-      "attacker_busoff": true,
-      "time_to_busoff_ms": 3.562,
-      "spoofs_landed": 1
-    },
-    {
-      "burst_nd": 100,
-      "inject_period_bits": 1500,
-      "attacker_busoff": true,
-      "time_to_busoff_ms": 5.824,
-      "spoofs_landed": 1
-    },
-    {
-      "burst_nd": 100,
-      "inject_period_bits": 4000,
-      "attacker_busoff": true,
-      "time_to_busoff_ms": 10.87,
-      "spoofs_landed": 1
-    },
-    {
-      "burst_nd": 100,
-      "inject_period_bits": 6000,
-      "attacker_busoff": true,
-      "time_to_busoff_ms": 14.872,
-      "spoofs_landed": 1
-    },
-    {
-      "burst_nd": 100,
-      "inject_period_bits": 10000,
+      "burst_nd": 64,
+      "attack_period_ms": 25,
       "attacker_busoff": false,
       "time_to_busoff_ms": -1,
-      "spoofs_landed": 60
+      "spoofs_landed": 40
     },
     {
-      "burst_nd": 128,
-      "inject_period_bits": 400,
+      "burst_nd": 100,
+      "attack_period_ms": 1,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 3.562,
+      "time_to_busoff_ms": 3.251,
       "spoofs_landed": 1
     },
     {
-      "burst_nd": 128,
-      "inject_period_bits": 1500,
+      "burst_nd": 100,
+      "attack_period_ms": 5,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 5.824,
+      "time_to_busoff_ms": 9.98,
       "spoofs_landed": 1
     },
     {
-      "burst_nd": 128,
-      "inject_period_bits": 4000,
+      "burst_nd": 100,
+      "attack_period_ms": 10,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 10.87,
+      "time_to_busoff_ms": 18.413,
       "spoofs_landed": 1
     },
     {
-      "burst_nd": 128,
-      "inject_period_bits": 6000,
+      "burst_nd": 100,
+      "attack_period_ms": 15,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 66
+    },
+    {
+      "burst_nd": 100,
+      "attack_period_ms": 25,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 40
+    },
+    {
+      "burst_nd": 256,
+      "attack_period_ms": 1,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 14.872,
+      "time_to_busoff_ms": 3.251,
       "spoofs_landed": 1
     },
     {
-      "burst_nd": 128,
-      "inject_period_bits": 10000,
+      "burst_nd": 256,
+      "attack_period_ms": 5,
       "attacker_busoff": true,
-      "time_to_busoff_ms": 22.702,
+      "time_to_busoff_ms": 9.98,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 256,
+      "attack_period_ms": 10,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 18.413,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 256,
+      "attack_period_ms": 15,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 28.929,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 256,
+      "attack_period_ms": 25,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 51.323,
       "spoofs_landed": 1
     }
   ]

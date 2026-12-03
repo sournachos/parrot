@@ -1,44 +1,65 @@
 """
-experiments.py -- runs the scenarios and writes CSV/JSON into out/.
-Run:  python3 experiments.py
+experiments.py -- replicates the Parrot paper's experiments on the bit-level
+simulator and writes CSV/JSON into out/.
 
-Scenarios
-  E1 baseline  : legitimate ECU + attacker, NO defense   -> spoofs land
-  E2 parrot    : same, Parrot Algorithm 1 (Second-Strike) -> first spoof
-                 lands (detection), attacker -> bus-off
-  E3 cost      : defender's own TEC under Parrot (E2 run)  -> brief
-                 error-passive at the 16th collision, recovers
-  E4 sweep     : time-to-bus-off vs injection rate
-  E5 falsepos  : legit-only bus, Parrot ON, no attacker  -> nobody bus-off
-  E6 chester   : E2 with / without the assisting node Chester
-  E7 burst ND  : Algorithm 1 burst length ND vs attacker injection period
+Run:  python3 experiments.py          (PARROT_TRIALS=5 for a quick run)
+
+Setup shared by every experiment (the paper's testbed parameters):
+  * 1 Mbit/s CAN, defended ID 0x00F, DLC = 7.
+  * Owner ECU sends its normal 0x00F frame every 10 ms and runs Parrot
+    Algorithm 1 (Second-Strike).
+  * Attacker spoofs 0x00F (DLC 7) at 200 Hz with +/-10 % timing jitter
+    (software-timed injector; the jitter also prevents artificial phase
+    locking with Chester's period).
+  * Each trial = 1 s of bus time with a seeded random phase. "Bus-off %" is
+    the share of trials in which the attacker reaches bus-off within 1 s.
+  * Controller speed is modelled by the minimum turnaround between a node's
+    own back-to-back frames: SJA1000 ~ 31 us, FPGA ~ 3 us (= the 3-bit
+    interframe space at 1 Mbit/s).
+
+Experiments
+  X1 slow defender  : Parrot on an SJA1000-class controller       (paper: 0 %)
+  X2 fast defender  : Parrot on an FPGA-class controller          (paper: 100 %)
+  X3 Chester sweep  : SJA1000 defender + Chester at 0.5 - 8 kHz   (paper exp. 3)
+  X4 latency        : queuing delay of lower-priority ECUs during attack and
+                      defense (custom critical-analysis experiment)
+Supplementary
+  S0 sanity         : no defense (spoofs land) / no attacker (no detections)
+  S1 burst length   : Algorithm 1 burst size ND vs attack period
 """
-import csv, json, os
+import csv
+import json
+import os
+import random
+import statistics as st
+
 from parrot_sim.can_core import NodeState
-from parrot_sim.simulator import EcuNode, Attacker, Bus, Chester
+from parrot_sim.simulator import Attacker, Bus, Chester, EcuNode
 
 OUT = os.path.join(os.path.dirname(__file__), "out")
 os.makedirs(OUT, exist_ok=True)
-BITRATE = 500_000
+
+BITRATE = 1_000_000
 BIT_US = 1e6 / BITRATE
+DEFENDED_ID = 0x00F
+DLC = 7
+OWNER_PAYLOAD = bytes([0x11] * DLC)
+SPOOF_PAYLOAD = bytes([0xDE] * DLC)
+OWNER_PERIOD_BITS = 10_000          # 10 ms
+ATTACK_PERIOD_BITS = 5_000          # 5 ms -> 200 Hz
+ATTACK_JITTER = 0.10
+TRIAL_BITS = 1_000_000              # 1 s
+N_TRIALS = int(os.environ.get("PARROT_TRIALS", "20"))
+
+CONTROLLERS = {"SJA1000": 31.0, "FPGA": 3.0}      # min turnaround, us
+CHESTER_FREQS_HZ = [500, 1000, 2000, 3000, 3500, 3750, 3900, 4000, 5000, 6000, 8000]
+BACKGROUND = [("ECU_0x100", 0x100, 2_000), ("ECU_0x200", 0x200, 5_000),
+              ("ECU_0x300", 0x300, 10_000)]      # name, ID, period (bits)
 
 
-def trace_rows(bus, owner_name, attacker_name):
-    rows = []
-    for s in bus.log:
-        o = s.counters.get(owner_name)
-        a = s.counters.get(attacker_name)
-        rows.append({
-            "t_ms": round(s.t_ms, 4),
-            "owner_tec": o[0] if o else "",
-            "owner_state": o[2] if o else "",
-            "attacker_tec": a[0] if a else "",
-            "attacker_state": a[2] if a else "",
-            "spoof_landed": int(s.spoof_landed),
-        })
-    return rows
-
-
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
 def write_csv(path, rows, header):
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=header)
@@ -46,154 +67,207 @@ def write_csv(path, rows, header):
         w.writerows(rows)
 
 
-def time_to_busoff_ms(bus, name):
+def ms(bits):
+    return round(bits * BIT_US / 1000, 3)
+
+
+def median(xs):
+    return round(st.median(xs), 3) if xs else None
+
+
+def busoff_t_ms(bus, name):
     for s in bus.log:
-        c = s.counters.get(name)
-        if c and c[2] == NodeState.BUS_OFF.value:
+        if s.counters[name][2] == NodeState.BUS_OFF.value:
             return s.t_ms
     return None
 
 
-summary = {"bitrate_bps": BITRATE}
-HEADER = ["t_ms", "owner_tec", "owner_state", "attacker_tec",
-          "attacker_state", "spoof_landed"]
+def build(seed, controller=None, chester_hz=None, attacker=True,
+          background=False, burst_nd=None, jitter=ATTACK_JITTER,
+          attack_period=ATTACK_PERIOD_BITS):
+    """One scenario. controller=None means the owner runs no defense."""
+    rng = random.Random(seed)
+    kw = {} if burst_nd is None else {"burst_nd": burst_nd}
+    owner = EcuNode("OWNER", DEFENDED_ID, payload=OWNER_PAYLOAD,
+                    period_bits=OWNER_PERIOD_BITS,
+                    phase=rng.randrange(OWNER_PERIOD_BITS),
+                    parrot=controller is not None,
+                    min_tx_gap_us=CONTROLLERS.get(controller, 3.0), **kw)
+    nodes = [owner]
+    atk = None
+    if attacker:
+        atk = Attacker("ATTACKER", DEFENDED_ID, spoof_payload=SPOOF_PAYLOAD,
+                       inject_period_bits=attack_period,
+                       phase=rng.randrange(attack_period),
+                       jitter=jitter, seed=seed + 1000)
+        nodes.append(atk)
+    chester = None
+    if chester_hz:
+        chester = Chester.at_frequency(chester_hz, BITRATE,
+                                       protected_ids=(DEFENDED_ID,))
+        nodes.append(chester)
+    bg = []
+    if background:
+        for name, arb_id, period in BACKGROUND:
+            bg.append(EcuNode(name, arb_id, payload=bytes([0x5A] * 8),
+                              period_bits=period, phase=rng.randrange(period)))
+        nodes += bg
+    return Bus(nodes, BITRATE), owner, atk, chester, bg
 
-# ---- E1 baseline: no defense ----------------------------------------------
-owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=False)
-atk = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500)
-bus = Bus([owner, atk], BITRATE)
-bus.run(200_000)
-write_csv(f"{OUT}/trace_baseline.csv", trace_rows(bus, owner.name, atk.name), HEADER)
-summary["E1_baseline"] = {
-    "defense": "none",
-    "spoofs_landed": bus.spoof_success,
-    "spoofs_suppressed": bus.spoof_suppressed,
-    "attacker_busoff": atk.bus_off,
-    "attacker_final_tec": atk.estate.tec,
-}
 
-# ---- E2 parrot: defense ON -------------------------------------------------
-owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
-atk = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500)
-bus = Bus([owner, atk], BITRATE)
-bus.run(200_000)
-write_csv(f"{OUT}/trace_parrot.csv", trace_rows(bus, owner.name, atk.name), HEADER)
-summary["E2_parrot"] = {
-    "defense": "parrot",
-    "spoofs_landed": bus.spoof_success,
-    "spoofs_suppressed": bus.spoof_suppressed,
-    "attacker_busoff": atk.bus_off,
-    "owner_busoff": owner.bus_off,
-    "time_to_attacker_busoff_ms": round(time_to_busoff_ms(bus, atk.name) or -1, 3),
-    "injections_until_busoff": atk.injections,
-    "detections": owner.detections,
-    "dmessages_sent": owner.dmessages_sent,
-    "defense_phases": [{"t_ms": round(t * BIT_US / 1000, 3), "mode": m}
-                       for t, m in owner.defense_log],
-}
-
-# ---- E3 defender cost: what Parrot costs the owner (same run as E2) --------
-# Under ISO 11898-1 rules, while the attacker is still error-active every
-# collision is aborted by its Active Error Flag and BOTH transmitters take
-# TEC += 8. Once the attacker turns error-passive its flag is recessive, the
-# owner's frame completes (TEC -= 1) and only the attacker keeps climbing.
-owner_tec = [(s.t_ms, s.counters[owner.name][0], s.counters[owner.name][2])
-             for s in bus.log if owner.name in s.counters]
-peak_t, peak_tec, _ = max(owner_tec, key=lambda r: r[1])
-summary["E3_defender_cost"] = {
-    "defense": "parrot",
-    "owner_peak_tec": peak_tec,
-    "owner_peak_t_ms": round(peak_t, 3),
-    "owner_final_tec": owner.estate.tec,
-    "owner_final_state": owner.estate.state.value,
-    "owner_ever_error_passive": any(st != NodeState.ERROR_ACTIVE.value
-                                    for _, _, st in owner_tec),
-    "owner_busoff": owner.bus_off,
-    "note": ("while the attacker is error-active, Active Error Flags abort "
-             "every collision and charge the owner too; both reach TEC=128 "
-             "after 16 collisions, the owner wins the 17th (TEC=127, back to "
-             "error-active) and recovers while the attacker is driven to "
-             "bus-off"),
-}
-
-# ---- E4 sweep: time-to-bus-off vs injection rate ---------------------------
-sweep = []
-for period in [400, 700, 1000, 1500, 2500, 4000, 6000]:
-    o = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
-    a = Attacker("ATTACKER", 0x120, inject_period_bits=period, phase=200)
-    b = Bus([o, a], BITRATE)
-    b.run(600_000)
-    rate_hz = 1.0 / (period * BIT_US * 1e-6)
-    sweep.append({
-        "inject_period_bits": period,
-        "inject_rate_hz": round(rate_hz, 1),
-        "time_to_busoff_ms": round(time_to_busoff_ms(b, a.name) or -1, 3),
-        "injections_until_busoff": a.injections,
-    })
-write_csv(f"{OUT}/sweep.csv", sweep,
-          ["inject_period_bits", "inject_rate_hz",
-           "time_to_busoff_ms", "injections_until_busoff"])
-summary["E4_sweep"] = sweep
-
-# ---- E5 false positives: legit-only bus, Parrot ON, no attacker ------------
-e0 = EcuNode("ECU_0x120", 0x120, period_bits=2000, phase=0, parrot=True)
-e1 = EcuNode("ECU_0x200", 0x200, period_bits=2600, phase=300, parrot=True)
-e2 = EcuNode("ECU_0x300", 0x300, period_bits=3100, phase=700, parrot=True)
-bus = Bus([e0, e1, e2], BITRATE)
-bus.run(300_000)
-summary["E5_false_positive"] = {
-    "scenario": "3 legit ECUs, Parrot ON, no attacker",
-    "any_busoff": any(n.bus_off for n in [e0, e1, e2]),
-    "max_tec": max(n.estate.tec for n in [e0, e1, e2]),
-    "spoofs_detected": bus.spoof_success + bus.spoof_suppressed,
-    "parrot_detections": sum(n.detections for n in [e0, e1, e2]),
-}
-
-# ---- E6 Chester: assisting node during the final strike --------------------
-e6 = {}
-for label, with_chester in (("without_chester", False), ("with_chester", True)):
-    o = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
-    a = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500)
-    ch = Chester("CHESTER", protected_ids=(0x120,))
-    b = Bus([o, a] + ([ch] if with_chester else []), BITRATE)
-    b.run(200_000)
-    busoff_ms = time_to_busoff_ms(b, a.name)
-    e6[label] = {
-        "spoofs_landed": b.spoof_success,
-        "attacker_busoff": a.bus_off,
-        "time_to_attacker_busoff_ms": round(busoff_ms or -1, 3),
-        "owner_busoff": o.bus_off,
-        "owner_final_state": o.estate.state.value,
-        "owner_dmessages_sent": o.dmessages_sent,
-        "chester_activations": ch.activations if with_chester else 0,
-        "chester_admessages_sent": ch.admessages_sent if with_chester else 0,
-        "chester_final_tec": ch.estate.tec if with_chester else None,
+def run_trial(seed, controller, chester_hz=None, stop_early=True):
+    bus, owner, atk, ch, _ = build(seed, controller, chester_hz)
+    bus.run(TRIAL_BITS, stop_when=(lambda: atk.bus_off) if stop_early else None)
+    owner_tecs = [s.counters["OWNER"][0] for s in bus.log]
+    return {
+        "seed": seed,
+        "controller": controller,
+        "chester_hz": chester_hz or 0,
+        "attacker_busoff": atk.bus_off,
+        "time_to_busoff_ms": round(busoff_t_ms(bus, "ATTACKER") or -1, 3),
+        "spoofs_landed": bus.spoof_success,
+        "detections": owner.detections,
+        "owner_peak_tec": max(owner_tecs) if owner_tecs else 0,
+        "owner_busoff": owner.bus_off,
+        "chester_admessages": ch.admessages_sent if ch else 0,
     }
-    if with_chester:
-        write_csv(f"{OUT}/trace_chester.csv", trace_rows(b, o.name, a.name), HEADER)
-summary["E6_chester"] = e6
 
-# ---- E7 burst length: ND must outlast the attacker's inter-arrival time ----
-e7 = []
-for nd in [16, 32, 64, 100, 128]:
-    for period in [400, 1500, 4000, 6000, 10000]:
-        o = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True, burst_nd=nd)
-        a = Attacker("ATTACKER", 0x120, inject_period_bits=period, phase=200)
-        b = Bus([o, a], BITRATE)
-        b.run(600_000)
-        e7.append({
-            "burst_nd": nd,
-            "inject_period_bits": period,
-            "attacker_busoff": a.bus_off,
-            "time_to_busoff_ms": round(time_to_busoff_ms(b, a.name) or -1, 3),
-            "spoofs_landed": b.spoof_success,
-        })
-write_csv(f"{OUT}/burst_nd.csv", e7,
-          ["burst_nd", "inject_period_bits", "attacker_busoff",
-           "time_to_busoff_ms", "spoofs_landed"])
-summary["E7_burst_nd"] = e7
+
+def aggregate(rows):
+    t = [r["time_to_busoff_ms"] for r in rows if r["attacker_busoff"]]
+    return {
+        "trials": len(rows),
+        "busoff_pct": round(100.0 * len(t) / len(rows), 1),
+        "time_to_busoff_ms": {"min": min(t) if t else None, "median": median(t),
+                              "max": max(t) if t else None},
+        "spoofs_landed_median": median([r["spoofs_landed"] for r in rows]),
+        "detections_median": median([r["detections"] for r in rows]),
+        "owner_peak_tec_max": max(r["owner_peak_tec"] for r in rows),
+        "owner_busoff_trials": sum(r["owner_busoff"] for r in rows),
+        "chester_admessages_median": median([r["chester_admessages"] for r in rows]),
+    }
+
+
+def trace_rows(bus):
+    return [{"t_ms": round(s.t_ms, 4),
+             "owner_tec": s.counters["OWNER"][0],
+             "owner_state": s.counters["OWNER"][2],
+             "attacker_tec": s.counters["ATTACKER"][0],
+             "attacker_state": s.counters["ATTACKER"][2],
+             "event": s.event, "winner": s.winner}
+            for s in bus.log]
+
+
+TRACE_HEADER = ["t_ms", "owner_tec", "owner_state", "attacker_tec",
+                "attacker_state", "event", "winner"]
+TRIAL_HEADER = ["seed", "controller", "chester_hz", "attacker_busoff",
+                "time_to_busoff_ms", "spoofs_landed", "detections",
+                "owner_peak_tec", "owner_busoff", "chester_admessages"]
+
+summary = {
+    "setup": {
+        "bitrate_bps": BITRATE, "defended_id": hex(DEFENDED_ID), "dlc": DLC,
+        "attack_rate_hz": BITRATE / ATTACK_PERIOD_BITS,
+        "attack_jitter": ATTACK_JITTER, "trial_ms": ms(TRIAL_BITS),
+        "trials": N_TRIALS, "controller_turnaround_us": CONTROLLERS,
+    }
+}
+seeds = range(N_TRIALS)
+
+# ---- S0 sanity: no defense / no attacker -----------------------------------
+bus, owner, atk, _, _ = build(0, controller=None)
+bus.run(TRIAL_BITS)
+nodef = {"spoofs_landed": bus.spoof_success, "attacker_busoff": atk.bus_off,
+         "attacker_busoff_ms": round(busoff_t_ms(bus, "ATTACKER") or -1, 3)}
+bus, owner, _, _, bg = build(0, controller="FPGA", attacker=False, background=True)
+for n in bg:
+    n.parrot = True
+bus.run(TRIAL_BITS)
+legit = [owner] + bg
+summary["S0_sanity"] = {
+    "no_defense": nodef,
+    "no_attacker": {"detections": sum(n.detections for n in legit),
+                    "any_busoff": any(n.bus_off for n in legit),
+                    "max_tec": max(n.estate.tec for n in legit)},
+}
+
+# ---- X1 / X2: controller speed (paper experiments 1 and 2) -----------------
+all_trials = []
+for key, controller in (("X1_sja1000", "SJA1000"), ("X2_fpga", "FPGA")):
+    rows = [run_trial(s, controller) for s in seeds]
+    all_trials += rows
+    summary[key] = {"controller": controller,
+                    "turnaround_us": CONTROLLERS[controller], **aggregate(rows)}
+    # representative trace (seed 0, first 40 ms, no early stop)
+    bus, *_ = build(0, controller)
+    bus.run(40_000)
+    write_csv(f"{OUT}/trace_{controller.lower()}.csv", trace_rows(bus), TRACE_HEADER)
+
+# ---- X3: Chester frequency sweep with the slow defender (paper exp. 3) ------
+sweep = []
+for hz in CHESTER_FREQS_HZ:
+    rows = [run_trial(s, "SJA1000", chester_hz=hz) for s in seeds]
+    all_trials += rows
+    agg = aggregate(rows)
+    sweep.append({"chester_hz": hz,
+                  "chester_period_us": round(BITRATE / hz * BIT_US, 1),
+                  **{k: v for k, v in agg.items() if k != "time_to_busoff_ms"},
+                  "time_to_busoff_ms_median": agg["time_to_busoff_ms"]["median"]})
+write_csv(f"{OUT}/chester_sweep.csv", sweep, list(sweep[0].keys()))
+summary["X3_chester_sweep"] = sweep
+write_csv(f"{OUT}/trials.csv", all_trials, TRIAL_HEADER)
+
+# ---- X4: latency of lower-priority traffic (custom experiment) -------------
+LAT_SCENARIOS = [
+    ("no_attack", dict(controller="FPGA", attacker=False)),
+    ("attack_no_defense", dict(controller=None)),
+    ("parrot_fpga", dict(controller="FPGA")),
+    ("parrot_sja1000_chester_4khz", dict(controller="SJA1000", chester_hz=4000)),
+    ("parrot_sja1000_chester_8khz", dict(controller="SJA1000", chester_hz=8000)),
+]
+lat_rows = []
+latency = {}
+for label, kw in LAT_SCENARIOS:
+    per_ecu = {name: [] for name, _, _ in BACKGROUND}
+    missed = {name: 0 for name, _, _ in BACKGROUND}
+    for s in seeds:
+        bus, owner, atk, ch, bg = build(s, background=True, **kw)
+        bus.run(TRIAL_BITS)
+        for n in bg:
+            per_ecu[n.name] += [d * BIT_US for _, d in n.latencies]
+            missed[n.name] += n.missed_periods
+    latency[label] = {}
+    for name, arb_id, period in BACKGROUND:
+        d = sorted(per_ecu[name])
+        row = {
+            "scenario": label, "ecu": name, "period_ms": ms(period),
+            "frames": len(d),
+            "mean_us": round(st.fmean(d), 1),
+            "p99_us": round(d[int(0.99 * (len(d) - 1))], 1),
+            "max_us": round(d[-1], 1),
+            "missed_periods": missed[name],
+        }
+        lat_rows.append(row)
+        latency[label][name] = {k: row[k] for k in
+                                ("mean_us", "p99_us", "max_us", "missed_periods")}
+write_csv(f"{OUT}/latency.csv", lat_rows, list(lat_rows[0].keys()))
+summary["X4_latency"] = latency
+
+# ---- S1: burst length ND vs attack period (FPGA defender, no jitter) --------
+nd_rows = []
+for nd in [16, 32, 64, 100, 256]:
+    for period_ms in [1, 5, 10, 15, 25]:
+        bus, owner, atk, _, _ = build(0, "FPGA", burst_nd=nd, jitter=0.0,
+                                      attack_period=int(period_ms * 1000 / BIT_US))
+        bus.run(TRIAL_BITS, stop_when=lambda: atk.bus_off)
+        nd_rows.append({"burst_nd": nd, "attack_period_ms": period_ms,
+                        "attacker_busoff": atk.bus_off,
+                        "time_to_busoff_ms": round(busoff_t_ms(bus, "ATTACKER") or -1, 3),
+                        "spoofs_landed": bus.spoof_success})
+write_csv(f"{OUT}/burst_nd.csv", nd_rows, list(nd_rows[0].keys()))
+summary["S1_burst_nd"] = nd_rows
 
 with open(f"{OUT}/summary.json", "w") as f:
     json.dump(summary, f, indent=2)
 
-print(json.dumps(summary, indent=2))
+print(json.dumps({k: v for k, v in summary.items() if k != "S1_burst_nd"}, indent=2))

@@ -46,6 +46,8 @@ jobs:
               "E3_defender_cost",
               "E4_sweep",
               "E5_false_positive",
+              "E6_chester",
+              "E7_burst_nd",
           }
           assert required <= summary.keys(), (
               f"Missing experiments: {sorted(required - summary.keys())}"
@@ -55,8 +57,13 @@ jobs:
           assert baseline["spoofs_landed"] > 0
           assert baseline["attacker_busoff"]
 
+          # Parrot Algorithm 1 (Second-Strike): the first spoof is what the
+          # owner detects, so exactly one lands before the counterattack.
           parrot = summary["E2_parrot"]
-          assert parrot["spoofs_landed"] == 0
+          assert parrot["spoofs_landed"] == 1, parrot
+          assert parrot["detections"] == 1, parrot
+          assert [p["mode"] for p in parrot["defense_phases"]] == [
+              "burst", "final", "monitor"], parrot
           assert parrot["attacker_busoff"]
           assert not parrot["owner_busoff"]
 
@@ -78,53 +85,27 @@ jobs:
           assert not false_positive["any_busoff"]
           assert false_positive["max_tec"] == 0
           assert false_positive["spoofs_detected"] == 0
+          assert false_positive["parrot_detections"] == 0
 
-          print("All experiment outcome contracts passed.")
-          PY
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
+          # Chester joins the final strike with 15 ADmessages; the outcome
+          # (one spoof, attacker bus-off, owner healthy) must hold either way.
+          for label, run in summary["E6_chester"].items():
+              assert run["spoofs_landed"] == 1, (label, run)
+              assert run["attacker_busoff"], (label, run)
+              assert not run["owner_busoff"], (label, run)
+          chester = summary["E6_chester"]["with_chester"]
+          assert chester["chester_activations"] == 1, chester
+          assert chester["chester_admessages_sent"] == 15, chester
 
-          summary = json.loads(Path("out/summary.json").read_text())
-
-          required = {
-              "E1_baseline",
-              "E2_parrot",
-              "E3_defender_cost",
-              "E4_sweep",
-              "E5_false_positive",
-          }
-          assert required <= summary.keys(), (
-              f"Missing experiments: {sorted(required - summary.keys())}"
-          )
-
-          baseline = summary["E1_baseline"]
-          assert baseline["spoofs_landed"] > 0
-          assert not baseline["attacker_busoff"]
-
-          parrot = summary["E2_parrot"]
-          assert parrot["spoofs_landed"] == 0
-          assert parrot["attacker_busoff"]
-          assert not parrot["owner_busoff"]
-
-          # ISO 11898-1: active error flags charge the owner too while the
-          # attacker is error-active, but the owner must stay error-active
-          # and recover once the attacker is ejected.
-          cost = summary["E3_defender_cost"]
-          assert 0 < cost["owner_peak_tec"] < 128, cost
-          assert not cost["owner_ever_error_passive"], cost
-          assert not cost["owner_busoff"], cost
-          assert cost["owner_final_tec"] < cost["owner_peak_tec"], cost
-
-          sweep = summary["E4_sweep"]
-          assert len(sweep) == 7
-          assert all(row["time_to_busoff_ms"] > 0 for row in sweep)
-
-          false_positive = summary["E5_false_positive"]
-          assert not false_positive["any_busoff"]
-          assert false_positive["max_tec"] == 0
-          assert false_positive["spoofs_detected"] == 0
+          # The burst must outlast the attacker's inter-arrival time: the
+          # default ND (100) covers the whole E4 sweep, ND=16 cannot stop a
+          # 1500-bit attacker, and every bus-off costs exactly one spoof.
+          nd = {(r["burst_nd"], r["inject_period_bits"]): r
+                for r in summary["E7_burst_nd"]}
+          assert all(nd[(100, p)]["attacker_busoff"] for p in (400, 1500, 4000, 6000))
+          assert not nd[(16, 1500)]["attacker_busoff"]
+          assert all(r["spoofs_landed"] == 1
+                     for r in summary["E7_burst_nd"] if r["attacker_busoff"])
 
           print("All experiment outcome contracts passed.")
           PY

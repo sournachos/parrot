@@ -4,15 +4,18 @@ Run:  python3 experiments.py
 
 Scenarios
   E1 baseline  : legitimate ECU + attacker, NO defense   -> spoofs land
-  E2 parrot    : same, Parrot defense ON                 -> attacker -> bus-off
-  E3 cost      : defender's own TEC under Parrot (E2 run)  -> spikes, stays
-                 error-active, recovers
+  E2 parrot    : same, Parrot Algorithm 1 (Second-Strike) -> first spoof
+                 lands (detection), attacker -> bus-off
+  E3 cost      : defender's own TEC under Parrot (E2 run)  -> brief
+                 error-passive at the 16th collision, recovers
   E4 sweep     : time-to-bus-off vs injection rate
   E5 falsepos  : legit-only bus, Parrot ON, no attacker  -> nobody bus-off
+  E6 chester   : E2 with / without the assisting node Chester
+  E7 burst ND  : Algorithm 1 burst length ND vs attacker injection period
 """
 import csv, json, os
 from parrot_sim.can_core import NodeState
-from parrot_sim.simulator import EcuNode, Attacker, Bus
+from parrot_sim.simulator import EcuNode, Attacker, Bus, Chester
 
 OUT = os.path.join(os.path.dirname(__file__), "out")
 os.makedirs(OUT, exist_ok=True)
@@ -83,6 +86,10 @@ summary["E2_parrot"] = {
     "owner_busoff": owner.bus_off,
     "time_to_attacker_busoff_ms": round(time_to_busoff_ms(bus, atk.name) or -1, 3),
     "injections_until_busoff": atk.injections,
+    "detections": owner.detections,
+    "dmessages_sent": owner.dmessages_sent,
+    "defense_phases": [{"t_ms": round(t * BIT_US / 1000, 3), "mode": m}
+                       for t, m in owner.defense_log],
 }
 
 # ---- E3 defender cost: what Parrot costs the owner (same run as E2) --------
@@ -103,9 +110,10 @@ summary["E3_defender_cost"] = {
                                     for _, _, st in owner_tec),
     "owner_busoff": owner.bus_off,
     "note": ("while the attacker is error-active, Active Error Flags abort "
-             "every collision and charge the owner too; the owner's TEC "
-             "spikes but stays below the error-passive threshold, then "
-             "decays once the attacker is error-passive / bus-off"),
+             "every collision and charge the owner too; both reach TEC=128 "
+             "after 16 collisions, the owner wins the 17th (TEC=127, back to "
+             "error-active) and recovers while the attacker is driven to "
+             "bus-off"),
 }
 
 # ---- E4 sweep: time-to-bus-off vs injection rate ---------------------------
@@ -138,7 +146,52 @@ summary["E5_false_positive"] = {
     "any_busoff": any(n.bus_off for n in [e0, e1, e2]),
     "max_tec": max(n.estate.tec for n in [e0, e1, e2]),
     "spoofs_detected": bus.spoof_success + bus.spoof_suppressed,
+    "parrot_detections": sum(n.detections for n in [e0, e1, e2]),
 }
+
+# ---- E6 Chester: assisting node during the final strike --------------------
+e6 = {}
+for label, with_chester in (("without_chester", False), ("with_chester", True)):
+    o = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
+    a = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500)
+    ch = Chester("CHESTER", protected_ids=(0x120,))
+    b = Bus([o, a] + ([ch] if with_chester else []), BITRATE)
+    b.run(200_000)
+    busoff_ms = time_to_busoff_ms(b, a.name)
+    e6[label] = {
+        "spoofs_landed": b.spoof_success,
+        "attacker_busoff": a.bus_off,
+        "time_to_attacker_busoff_ms": round(busoff_ms or -1, 3),
+        "owner_busoff": o.bus_off,
+        "owner_final_state": o.estate.state.value,
+        "owner_dmessages_sent": o.dmessages_sent,
+        "chester_activations": ch.activations if with_chester else 0,
+        "chester_admessages_sent": ch.admessages_sent if with_chester else 0,
+        "chester_final_tec": ch.estate.tec if with_chester else None,
+    }
+    if with_chester:
+        write_csv(f"{OUT}/trace_chester.csv", trace_rows(b, o.name, a.name), HEADER)
+summary["E6_chester"] = e6
+
+# ---- E7 burst length: ND must outlast the attacker's inter-arrival time ----
+e7 = []
+for nd in [16, 32, 64, 100, 128]:
+    for period in [400, 1500, 4000, 6000, 10000]:
+        o = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True, burst_nd=nd)
+        a = Attacker("ATTACKER", 0x120, inject_period_bits=period, phase=200)
+        b = Bus([o, a], BITRATE)
+        b.run(600_000)
+        e7.append({
+            "burst_nd": nd,
+            "inject_period_bits": period,
+            "attacker_busoff": a.bus_off,
+            "time_to_busoff_ms": round(time_to_busoff_ms(b, a.name) or -1, 3),
+            "spoofs_landed": b.spoof_success,
+        })
+write_csv(f"{OUT}/burst_nd.csv", e7,
+          ["burst_nd", "inject_period_bits", "attacker_busoff",
+           "time_to_busoff_ms", "spoofs_landed"])
+summary["E7_burst_nd"] = e7
 
 with open(f"{OUT}/summary.json", "w") as f:
     json.dump(summary, f, indent=2)

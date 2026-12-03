@@ -7,6 +7,21 @@ Models ISO 11898-1 timing and scheduling rules:
   * Suspend Transmission (+8 recessive bits for Error-Passive transmitters).
   * Per-controller minimum inter-transmission gap (`min_tx_gap_us`) and
     interframe recessive bit accounting for pending Passive Error Flags.
+
+Parrot (Dagan & Wool) is implemented inside the nodes, not the bus:
+  * EcuNode(parrot=True) runs Algorithm 1 (Second-Strike). It only uses what
+    a real controller can observe: completed frames on the bus and its own
+    error counters. A completed frame carrying its own ID that it did not
+    send raises `suspect_found`; it then sends a burst of up to ND Dmessages
+    (own ID, all-0x00 data). Colliding with the attacker's next spoof drives
+    both to ERROR_PASSIVE (16 active collisions); the defender sees this in
+    its own TEC, wins the 17th collision, then sends 15 final Dmessages
+    whose back-to-back SOFs cut the attacker's Passive Error Flag short
+    (136 + 15 * 8 = 256 -> bus-off).
+  * Chester is a cooperating neighbour. When it observes error-aborted
+    frames on a protected ID followed by a completed Dmessage, it sends 15
+    ADmessages (ID 0x022, DLC 7, data 0x00) back-to-back, keeping the bus
+    busy even when the defender's own controller is too slow to do so.
 """
 
 from __future__ import annotations
@@ -25,6 +40,33 @@ IFS_BITS = 3                   # Intermission (3 recessive bits)
 SUSPEND_TX_BITS = 8            # Extra recessive bits for Error-Passive transmitters
 FRAME_TAIL_RECESSIVE_BITS = 8  # ACK delimiter (1) + EOF (7)
 ACTIVE_ERROR_OVERHEAD_BITS = 14  # 6 dominant Active Error Flag + 8 Error Delimiter
+
+# Parrot Algorithm 1 (Second-Strike) parameters
+PARROT_BURST_ND = 100          # ND: max Dmessages in the burst before giving up;
+                               # the burst must outlast the attacker's inter-arrival
+                               # time (E7): 100 x ~87 bits ~ 17 ms at 500 kbit/s
+PARROT_FINAL_DMESSAGES = 15    # final Dmessages after reaching ERROR_PASSIVE
+
+# Chester (assisting node) parameters
+CHESTER_ID = 0x022
+CHESTER_DLC = 7
+CHESTER_ADMESSAGES = 15
+
+
+@dataclass
+class BusEvent:
+    """What every node on the bus can observe about one bus slot."""
+    t_bits: int
+    kind: str                  # "tx" (frame completed) or "abort" (error frame)
+    arb_id: int                # identifier that was on the bus
+    frame: Frame | None        # completed frame (None when aborted)
+    winner: "Node | None"      # transmitter of the completed frame
+    transmitters: list         # nodes that transmitted in this slot
+
+
+def is_dmessage(frame: Frame) -> bool:
+    """A Parrot Dmessage carries an all-dominant (0x00) payload."""
+    return frame.dlc > 0 and all(b == 0 for b in frame.data)
 
 
 # ---------------------------------------------------------------------------
@@ -51,8 +93,16 @@ class Node:
     def set_next_tx_cooldown(self, frame_end_t: int, bitrate: int) -> None:
         self.earliest_tx_t = max(self.earliest_tx_t, frame_end_t + self._gap_bits(bitrate))
 
+    def observe(self, ev: BusEvent) -> None:
+        """Called after every bus slot. Default: nothing to react to."""
+
 
 class EcuNode(Node):
+    """Legitimate ECU that owns `owned_id`. With parrot=True it runs Parrot
+    Algorithm 1 (Second-Strike) to defend that ID."""
+
+    MONITOR, BURST, FINAL = "monitor", "burst", "final"
+
     def __init__(
         self,
         name: str,
@@ -62,6 +112,8 @@ class EcuNode(Node):
         phase: int = 0,
         parrot: bool = False,
         min_tx_gap_us: float = 0.0,
+        burst_nd: int = PARROT_BURST_ND,
+        final_dmessages: int = PARROT_FINAL_DMESSAGES,
     ):
         super().__init__(name, min_tx_gap_us=min_tx_gap_us)
         self.owned_id = owned_id
@@ -69,24 +121,150 @@ class EcuNode(Node):
         self.period_bits = period_bits
         self.next_tx = phase
         self.parrot = parrot
+        self.burst_nd = burst_nd
+        self.final_dmessages = final_dmessages
+
+        # Algorithm 1 state
+        self.mode = self.MONITOR
+        self.suspect_found = False
+        self.reached_passive = False
+        self.burst_sent = 0
+        self.final_remaining = 0
+        # Telemetry
+        self.detections = 0
+        self.dmessages_sent = 0
+        self.defense_log: list[tuple[int, str]] = []
+
+    # -- scheduling ---------------------------------------------------------
+    @property
+    def defending(self) -> bool:
+        return self.mode != self.MONITOR
 
     def ready(self, t: int) -> bool:
         if self.bus_off or t < self.earliest_tx_t:
             return False
-        return (self.pending_frame is not None) or (t >= self.next_tx)
+        if self.pending_frame is not None or self.defending:
+            return True        # Dmessages go out back-to-back
+        return t >= self.next_tx
+
+    def dmessage(self) -> Frame:
+        """Dmessage: own ID, same DLC as normal traffic, all-dominant data."""
+        return Frame(self.owned_id, b"\x00" * max(1, len(self.payload)))
 
     def frame(self) -> Frame:
         if self.pending_frame is not None:
             return self.pending_frame
+        if self.defending:
+            return self.dmessage()
         return Frame(self.owned_id, self.payload)
 
     def scheduled_sent(self, t: int) -> None:
+        sent = self.frame()
         self.pending_frame = None
         while self.next_tx <= t:
             self.next_tx += self.period_bits
+        if self.defending and sent.arb_id == self.owned_id and is_dmessage(sent):
+            self._dmessage_completed(t)
 
-    def parrot_frame(self) -> Frame:
-        return Frame(self.owned_id, b"\x00" * max(1, len(self.payload)))
+    # -- Algorithm 1 (Second-Strike) ----------------------------------------
+    def _set_mode(self, t: int, mode: str) -> None:
+        self.mode = mode
+        self.defense_log.append((t, mode))
+
+    def _dmessage_completed(self, t: int) -> None:
+        self.dmessages_sent += 1
+        if self.mode == self.BURST:
+            if self.reached_passive:
+                # Won the symmetry-breaking collision: final strike.
+                self.final_remaining = self.final_dmessages
+                self._set_mode(t, self.FINAL)
+                return
+            self.burst_sent += 1
+            if self.burst_sent >= self.burst_nd:
+                # No collision during the burst: stand down.
+                self._end_defense(t)
+        elif self.mode == self.FINAL:
+            self.final_remaining -= 1
+            if self.final_remaining <= 0:
+                self._end_defense(t)
+
+    def _end_defense(self, t: int) -> None:
+        self.suspect_found = False
+        self.reached_passive = False
+        self.burst_sent = 0
+        self.final_remaining = 0
+        self._set_mode(t, self.MONITOR)
+
+    def observe(self, ev: BusEvent) -> None:
+        if not self.parrot or self.bus_off:
+            return
+        # Burst phase: our own TEC tells us when the colliding pair (us and
+        # the attacker, charged symmetrically) has reached ERROR_PASSIVE.
+        if self.mode == self.BURST and self.estate.state is NodeState.ERROR_PASSIVE:
+            self.reached_passive = True
+        # Detection: a completed frame with our ID that we did not send.
+        if (self.mode == self.MONITOR and ev.kind == "tx"
+                and ev.arb_id == self.owned_id and ev.winner is not self):
+            self.suspect_found = True
+            self.detections += 1
+            self.burst_sent = 0
+            self.reached_passive = False
+            self.pending_frame = None   # drop queued normal traffic
+            self._set_mode(ev.t_bits, self.BURST)
+
+
+class Chester(Node):
+    """Assisting neighbour node. After observing a Parrot counterattack on a
+    protected ID (error-aborted frames on that ID, then a completed
+    Dmessage), it sends ADmessages back-to-back so the attacker's Passive
+    Error Flag never gets the 14 recessive bits it needs."""
+
+    def __init__(
+        self,
+        name: str = "CHESTER",
+        protected_ids: tuple[int, ...] = (),
+        assist_id: int = CHESTER_ID,
+        dlc: int = CHESTER_DLC,
+        admessages: int = CHESTER_ADMESSAGES,
+        min_tx_gap_us: float = 0.0,
+    ):
+        super().__init__(name, min_tx_gap_us=min_tx_gap_us)
+        self.protected_ids = set(protected_ids)
+        self.assist_id = assist_id
+        self.dlc = dlc
+        self.admessages = admessages
+        self.remaining = 0
+        self.aborts_seen: dict[int, int] = {}
+        self.activations = 0
+        self.admessages_sent = 0
+
+    def admessage(self) -> Frame:
+        return Frame(self.assist_id, b"\x00" * self.dlc)
+
+    def ready(self, t: int) -> bool:
+        if self.bus_off or t < self.earliest_tx_t:
+            return False
+        return self.pending_frame is not None or self.remaining > 0
+
+    def frame(self) -> Frame:
+        return self.pending_frame or self.admessage()
+
+    def scheduled_sent(self, t: int) -> None:
+        self.pending_frame = None
+        self.admessages_sent += 1
+        self.remaining = max(0, self.remaining - 1)
+
+    def observe(self, ev: BusEvent) -> None:
+        if self.bus_off or ev.arb_id not in self.protected_ids:
+            return
+        if ev.kind == "abort":
+            self.aborts_seen[ev.arb_id] = self.aborts_seen.get(ev.arb_id, 0) + 1
+            return
+        if is_dmessage(ev.frame) and self.aborts_seen.get(ev.arb_id, 0) > 0:
+            # Defender broke the symmetry: join the final strike.
+            self.remaining = self.admessages
+            self.activations += 1
+        self.aborts_seen[ev.arb_id] = 0
 
 
 class Attacker(Node):
@@ -170,6 +348,11 @@ class Bus:
             )
         )
 
+    def _broadcast(self, ev: BusEvent) -> None:
+        for n in self.nodes:
+            if not n.bus_off:
+                n.observe(ev)
+
     def _evaluate_interframe_gaps(self, available_recessive_bits: int) -> None:
         """Check pending Passive Error Flags against the recessive gap before SOF."""
         for n in self.nodes:
@@ -197,13 +380,6 @@ class Bus:
                     continue
 
             contenders = [(n, n.frame()) for n in ready]
-
-            # --- Temporary Parrot hook (to be replaced by Algorithm 1) -----
-            spoofed_ids = {f.arb_id for (n, f) in contenders if isinstance(n, Attacker)}
-            for n in self.nodes:
-                if isinstance(n, EcuNode) and n.parrot and not n.bus_off:
-                    if n.owned_id in spoofed_ids and n not in [c[0] for c in contenders]:
-                        contenders.append((n, n.parrot_frame()))
 
             # --- Resolve & apply CAN error rules ---------------------------
             if len(contenders) == 1:
@@ -240,6 +416,10 @@ class Bus:
                         n.pending_frame = None
 
                 self._record(t, f"abort({result_field})", "NONE", False)
+                aborted_ids = {f.arb_id for n, f in contenders if n in losers_bit}
+                self._broadcast(BusEvent(
+                    t, "abort", min(aborted_ids or {contenders[0][1].arb_id}),
+                    None, None, [n for n, _ in contenders]))
                 last_frame_end_t = frame_end_t
                 t = frame_end_t + IFS_BITS
                 continue
@@ -258,6 +438,7 @@ class Bus:
                     self.spoof_suppressed += 1
 
             # Winner succeeded: clear pending frame and advance period
+            winner.pending_frame = winning_frame
             winner.scheduled_sent(t)
             winner.set_next_tx_cooldown(frame_end_t, self.bitrate)
             if isinstance(winner, Attacker):
@@ -276,6 +457,9 @@ class Bus:
                     ln.pending_frame = None
 
             self._record(t, f"tx({result_field})", winner.name, spoof_landed)
+            self._broadcast(BusEvent(
+                t, "tx", winning_frame.arb_id, winning_frame, winner,
+                [n for n, _ in contenders]))
             last_frame_end_t = frame_end_t
             t = frame_end_t + IFS_BITS
 

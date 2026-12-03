@@ -232,8 +232,9 @@ def test_bus_retransmission_and_interframe_gap_timing() -> None:
     assert eve_escaped.estate.pending_passive_flag is False
 
 def test_parrot_defender_stays_error_active() -> None:
-    """Under Parrot the attacker reaches bus-off while the owner peaks at TEC=128
-    during the 16 active collisions and recovers to ERROR_ACTIVE afterward."""
+    """Under Parrot the first spoof lands (it is what triggers detection), the
+    attacker then reaches bus-off while the owner peaks at TEC=128 during the
+    16 active collisions and recovers to ERROR_ACTIVE afterward."""
     from parrot_sim.simulator import Attacker, Bus, EcuNode
 
     owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
@@ -244,10 +245,99 @@ def test_parrot_defender_stays_error_active() -> None:
     owner_tec = [s.counters[owner.name][0] for s in log if owner.name in s.counters]
 
     assert atk.bus_off
-    assert bus.spoof_success == 0
+    assert bus.spoof_success == 1        # Second-Strike: the first spoof lands
     assert max(owner_tec) == 128
     assert owner.estate.state is NodeState.ERROR_ACTIVE
     assert owner.estate.tec < 128
+
+
+def test_parrot_detection_requires_foreign_frame_with_own_id() -> None:
+    """suspectFound is raised only by a completed frame carrying the owner's
+    ID that the owner did not send -- not by its own traffic or other IDs."""
+    from parrot_sim.simulator import Attacker, Bus, EcuNode
+
+    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
+    other = EcuNode("ECU_0x200", 0x200, period_bits=2600, phase=300, parrot=True)
+    Bus([owner, other]).run(duration_bits=50_000)
+    assert owner.detections == 0 and other.detections == 0
+    assert owner.mode == EcuNode.MONITOR
+
+    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
+    atk = Attacker("ATTACKER", 0x120, inject_period_bits=10**9, phase=500,
+                   max_injections=1)
+    Bus([owner, atk]).run(duration_bits=600)
+    assert owner.suspect_found and owner.detections == 1
+    assert owner.mode == EcuNode.BURST
+
+
+def test_second_strike_burst_then_fifteen_final_dmessages() -> None:
+    """Algorithm 1: burst until the owner sees itself ERROR_PASSIVE (both at
+    TEC=128), win the 17th collision (127 vs 136), then 15 final Dmessages
+    take the attacker to 136 + 15*8 = 256."""
+    from parrot_sim.simulator import Attacker, Bus, EcuNode, is_dmessage
+
+    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
+    atk = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500)
+    bus = Bus([owner, atk])
+    log = bus.run(duration_bits=20_000)
+
+    assert [m for _, m in owner.defense_log] == ["burst", "final", "monitor"]
+    aborts = [s for s in log if s.event.startswith("abort")]
+    assert len(aborts) == 16
+    assert aborts[-1].counters["ATTACKER"][0] == 128
+    assert aborts[-1].counters["ECU_0x120"][0] == 128
+
+    t_final = dict((m, t) for t, m in owner.defense_log)["final"]
+    strike = next(s for s in log if s.t_bits == t_final)
+    assert strike.winner == "ECU_0x120"
+    assert strike.counters["ECU_0x120"][0] == 127
+    assert strike.counters["ATTACKER"][0] == 136
+
+    final_frames = [s for s in log if t_final < s.t_bits and s.winner == "ECU_0x120"]
+    assert len(final_frames) >= owner.final_dmessages == 15
+    assert atk.bus_off and atk.estate.tec == 256
+    assert is_dmessage(owner.dmessage()) and owner.dmessage().arb_id == 0x120
+
+
+def test_burst_stands_down_after_nd_dmessages() -> None:
+    """With no further spoof to collide with, the burst ends after ND
+    Dmessages and the owner returns to monitoring with clean counters."""
+    from parrot_sim.simulator import Attacker, Bus, EcuNode
+
+    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True, burst_nd=10)
+    atk = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500,
+                   max_injections=1)
+    Bus([owner, atk]).run(duration_bits=20_000)
+
+    assert owner.detections == 1
+    assert owner.dmessages_sent == 10
+    assert owner.mode == EcuNode.MONITOR and not owner.suspect_found
+    assert owner.estate.tec == 0 and not atk.bus_off
+
+
+def test_chester_sends_admessages_after_counterattack() -> None:
+    """Chester sends 15 ADmessages (ID 0x022, DLC 7, data 0x00) once it has
+    seen error-aborted frames on a protected ID followed by a Dmessage, and
+    stays silent on ordinary traffic."""
+    from parrot_sim.simulator import Attacker, Bus, Chester, EcuNode
+
+    ch = Chester(protected_ids=(0x120,))
+    ad = ch.admessage()
+    assert (ad.arb_id, ad.dlc, ad.data) == (0x022, 7, b"\x00" * 7)
+
+    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
+    quiet = Chester(protected_ids=(0x120,))
+    Bus([owner, quiet]).run(duration_bits=50_000)
+    assert quiet.activations == 0 and quiet.admessages_sent == 0
+
+    owner = EcuNode("ECU_0x120", 0x120, period_bits=2000, parrot=True)
+    atk = Attacker("ATTACKER", 0x120, inject_period_bits=1500, phase=500)
+    bus = Bus([owner, atk, ch])
+    log = bus.run(duration_bits=20_000)
+    assert ch.activations == 1
+    assert ch.admessages_sent == 15
+    assert sum(1 for s in log if s.winner == "CHESTER") == 15
+    assert atk.bus_off and not owner.bus_off and not ch.bus_off
 
 
 def run_all() -> None:
@@ -260,7 +350,11 @@ def run_all() -> None:
         test_collision_counter_edge_cases,
         test_bus_integration_smoke,
         test_bus_retransmission_and_interframe_gap_timing,
-        test_parrot_defender_stays_error_active
+        test_parrot_defender_stays_error_active,
+        test_parrot_detection_requires_foreign_frame_with_own_id,
+        test_second_strike_burst_then_fifteen_final_dmessages,
+        test_burst_stands_down_after_nd_dmessages,
+        test_chester_sends_admessages_after_counterattack,
     ]
     for fn in tests:
         fn()

@@ -2,78 +2,296 @@
   "bitrate_bps": 500000,
   "E1_baseline": {
     "defense": "none",
-    "spoofs_landed": 100,
-    "spoofs_suppressed": 33,
-    "attacker_busoff": false,
-    "attacker_final_tec": 165
+    "spoofs_landed": 121,
+    "spoofs_suppressed": 47,
+    "attacker_busoff": true,
+    "attacker_final_tec": 256
   },
   "E2_parrot": {
     "defense": "parrot",
-    "spoofs_landed": 0,
-    "spoofs_suppressed": 32,
+    "spoofs_landed": 1,
+    "spoofs_suppressed": 22,
     "attacker_busoff": true,
     "owner_busoff": false,
-    "time_to_attacker_busoff_ms": 94.0,
-    "injections_until_busoff": 32
+    "time_to_attacker_busoff_ms": 6.424,
+    "injections_until_busoff": 1,
+    "detections": 1,
+    "dmessages_sent": 33,
+    "defense_phases": [
+      {
+        "t_ms": 1.0,
+        "mode": "burst"
+      },
+      {
+        "t_ms": 4.684,
+        "mode": "final"
+      },
+      {
+        "t_ms": 7.294,
+        "mode": "monitor"
+      }
+    ]
   },
   "E3_defender_cost": {
     "defense": "parrot",
-    "owner_peak_tec": 121,
-    "owner_peak_t_ms": 46.0,
-    "owner_final_tec": 21,
+    "owner_peak_tec": 128,
+    "owner_peak_t_ms": 4.634,
+    "owner_final_tec": 14,
     "owner_final_state": "error_active",
-    "owner_ever_error_passive": false,
+    "owner_ever_error_passive": true,
     "owner_busoff": false,
-    "note": "while the attacker is error-active, Active Error Flags abort every collision and charge the owner too; the owner's TEC spikes but stays below the error-passive threshold, then decays once the attacker is error-passive / bus-off"
+    "note": "while the attacker is error-active, Active Error Flags abort every collision and charge the owner too; both reach TEC=128 after 16 collisions, the owner wins the 17th (TEC=127, back to error-active) and recovers while the attacker is driven to bus-off"
   },
   "E4_sweep": [
     {
       "inject_period_bits": 400,
       "inject_rate_hz": 1250.0,
-      "time_to_busoff_ms": 25.2,
-      "injections_until_busoff": 32
+      "time_to_busoff_ms": 3.562,
+      "injections_until_busoff": 1
     },
     {
       "inject_period_bits": 700,
       "inject_rate_hz": 714.3,
-      "time_to_busoff_ms": 43.8,
-      "injections_until_busoff": 32
+      "time_to_busoff_ms": 4.258,
+      "injections_until_busoff": 1
     },
     {
       "inject_period_bits": 1000,
       "inject_rate_hz": 500.0,
-      "time_to_busoff_ms": 62.4,
-      "injections_until_busoff": 32
+      "time_to_busoff_ms": 4.78,
+      "injections_until_busoff": 1
     },
     {
       "inject_period_bits": 1500,
       "inject_rate_hz": 333.3,
-      "time_to_busoff_ms": 93.4,
-      "injections_until_busoff": 32
+      "time_to_busoff_ms": 5.824,
+      "injections_until_busoff": 1
     },
     {
       "inject_period_bits": 2500,
       "inject_rate_hz": 200.0,
-      "time_to_busoff_ms": 155.4,
-      "injections_until_busoff": 32
+      "time_to_busoff_ms": 7.738,
+      "injections_until_busoff": 1
     },
     {
       "inject_period_bits": 4000,
       "inject_rate_hz": 125.0,
-      "time_to_busoff_ms": 248.4,
-      "injections_until_busoff": 32
+      "time_to_busoff_ms": 10.87,
+      "injections_until_busoff": 1
     },
     {
       "inject_period_bits": 6000,
       "inject_rate_hz": 83.3,
-      "time_to_busoff_ms": 372.4,
-      "injections_until_busoff": 32
+      "time_to_busoff_ms": 14.872,
+      "injections_until_busoff": 1
     }
   ],
   "E5_false_positive": {
     "scenario": "3 legit ECUs, Parrot ON, no attacker",
     "any_busoff": false,
     "max_tec": 0,
-    "spoofs_detected": 0
-  }
+    "spoofs_detected": 0,
+    "parrot_detections": 0
+  },
+  "E6_chester": {
+    "without_chester": {
+      "spoofs_landed": 1,
+      "attacker_busoff": true,
+      "time_to_attacker_busoff_ms": 6.424,
+      "owner_busoff": false,
+      "owner_final_state": "error_active",
+      "owner_dmessages_sent": 33,
+      "chester_activations": 0,
+      "chester_admessages_sent": 0,
+      "chester_final_tec": null
+    },
+    "with_chester": {
+      "spoofs_landed": 1,
+      "attacker_busoff": true,
+      "time_to_attacker_busoff_ms": 8.106,
+      "owner_busoff": false,
+      "owner_final_state": "error_active",
+      "owner_dmessages_sent": 33,
+      "chester_activations": 1,
+      "chester_admessages_sent": 15,
+      "chester_final_tec": 0
+    }
+  },
+  "E7_burst_nd": [
+    {
+      "burst_nd": 16,
+      "inject_period_bits": 400,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 3.562,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 16,
+      "inject_period_bits": 1500,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 400
+    },
+    {
+      "burst_nd": 16,
+      "inject_period_bits": 4000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 150
+    },
+    {
+      "burst_nd": 16,
+      "inject_period_bits": 6000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 100
+    },
+    {
+      "burst_nd": 16,
+      "inject_period_bits": 10000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 60
+    },
+    {
+      "burst_nd": 32,
+      "inject_period_bits": 400,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 3.562,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 32,
+      "inject_period_bits": 1500,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 5.824,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 32,
+      "inject_period_bits": 4000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 150
+    },
+    {
+      "burst_nd": 32,
+      "inject_period_bits": 6000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 100
+    },
+    {
+      "burst_nd": 32,
+      "inject_period_bits": 10000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 60
+    },
+    {
+      "burst_nd": 64,
+      "inject_period_bits": 400,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 3.562,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 64,
+      "inject_period_bits": 1500,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 5.824,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 64,
+      "inject_period_bits": 4000,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 10.87,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 64,
+      "inject_period_bits": 6000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 100
+    },
+    {
+      "burst_nd": 64,
+      "inject_period_bits": 10000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 60
+    },
+    {
+      "burst_nd": 100,
+      "inject_period_bits": 400,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 3.562,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 100,
+      "inject_period_bits": 1500,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 5.824,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 100,
+      "inject_period_bits": 4000,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 10.87,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 100,
+      "inject_period_bits": 6000,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 14.872,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 100,
+      "inject_period_bits": 10000,
+      "attacker_busoff": false,
+      "time_to_busoff_ms": -1,
+      "spoofs_landed": 60
+    },
+    {
+      "burst_nd": 128,
+      "inject_period_bits": 400,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 3.562,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 128,
+      "inject_period_bits": 1500,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 5.824,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 128,
+      "inject_period_bits": 4000,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 10.87,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 128,
+      "inject_period_bits": 6000,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 14.872,
+      "spoofs_landed": 1
+    },
+    {
+      "burst_nd": 128,
+      "inject_period_bits": 10000,
+      "attacker_busoff": true,
+      "time_to_busoff_ms": 22.702,
+      "spoofs_landed": 1
+    }
+  ]
 }
